@@ -90,7 +90,8 @@ enum PadesSignature {
                                                                    w: vis.w, h: vis.h, exact: vis.exact)
             placement = placed
             let bodies = try Appearance.objects(Appearance.Params(w: vis.w, h: vis.h, rotate: rot, name: vis.name, role: vis.role,
-                                                                  lang: vis.lang, date: vis.date, url: vis.url), ids: apIDs)
+                                                                  lang: vis.lang, date: vis.date, url: vis.url, seal: vis.seal),
+                                              ids: apIDs)
             inc.writeObject(fieldID, Appearance.widget(fieldName: fieldName, rect: rect, page: p.ref, sigID: sigID, formID: apIDs[0]))
             for (i, b) in bodies.enumerated() { inc.writeObject(apIDs[i], b) }
             page = p
@@ -144,7 +145,8 @@ enum PadesSignature {
         guard cms.count <= placeholderBytes else { throw Failure.placeholderOverflow(cms.count) }
         guard br.count == 4 else { throw Failure.byteRangeMismatch }
         let a = br[1], b = br[2]
-        guard br[0] == 0, a > 0, b == a + 2 * placeholderBytes + 2, b + br[3] == prepared.count,
+        guard br[0] == 0, a > 0, a < prepared.count, br[3] >= 0, br[3] <= prepared.count,
+              b == a + 2 * placeholderBytes + 2, b + br[3] == prepared.count,
               prepared[a] == 0x3C, prepared[b - 1] == 0x3E else { throw Failure.byteRangeMismatch }
         guard prepared[(a + 1)..<(b - 1)].allSatisfy({ $0 == 0x30 }) else { throw Failure.alreadyFilled }
         var out = prepared
@@ -163,7 +165,7 @@ enum PadesSignature {
     static func signatureContents(_ signed: [UInt8], byteRange br: [Int]) throws -> [UInt8] {
         guard br.count == 4 else { throw Failure.byteRangeMismatch }
         let a = br[1], b = br[2]
-        guard br[0] == 0, a > 0, b > a + 2, b <= signed.count, signed[a] == 0x3C, signed[b - 1] == 0x3E,
+        guard br[0] == 0, a > 0, a < signed.count, b > a + 2, b <= signed.count, signed[a] == 0x3C, signed[b - 1] == 0x3E,
               (b - a - 2) % 2 == 0 else { throw Failure.byteRangeMismatch }
         var out = [UInt8]()
         out.reserveCapacity((b - a - 2) / 2)

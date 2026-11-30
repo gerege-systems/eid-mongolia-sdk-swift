@@ -25,7 +25,8 @@ public enum EidPades {
     // MARK: - Types
 
     public struct PrepareOptions: Sendable {
-        /// Citizen SIGN certificate (DER) — signingCertificateV2.
+        /// Signer certificate (DER) — signingCertificateV2: the citizen SIGN certificate, or an organisation e-Seal
+        /// certificate (then a visible `appearance` draws the seal stamp, APPEARANCE_SPEC.md §6, and needs no docId).
         public var signerCert: Data
         /// Issuer chain DER (04, 03, 02). nil → built from the embedded eID chain.
         public var chain: [Data]?
@@ -37,7 +38,10 @@ public enum EidPades {
         public var claimedRole: String?
         /// /M. nil → now.
         public var signingTime: Date?
-        /// Document UUID (verify page/QR). nil → generated for the first eID signature, read from the page otherwise.
+        /// Document UUID (verify page/QR). Unsigned document: this, else a random one. Signed document
+        /// (APPEARANCE_SPEC.md §6.6): read from its verify page, else from the earliest QR stamp of an e-Seal signature,
+        /// else this (the caller then registers it); a different found docId → REQUEST_INVALID. Never random on a signed
+        /// document — a QR stamp with no docId is REQUEST_INVALID.
         public var docId: String?
         /// Append the verification (QR) page — only for an unsigned document (first eID signature).
         public var verifyPage: Bool
@@ -52,6 +56,10 @@ public enum EidPades {
         public var lang: String?
         /// Visible signature (APPEARANCE_SPEC.md); nil → invisible (default, byte-identical to before).
         public var appearance: SignatureAppearance?
+        /// Draw an e-Seal certificate's stamp WITH the QR (APPEARANCE_SPEC.md §6.5, golden v13). Not public (Go
+        /// `PrepareOptions.sealQR`): the QR promises a registered `/verify/<docId>/<rev>`, so only a writer that registers
+        /// the seal may emit it — today only the golden cases marked `"sealQr": true` set it.
+        var sealQR = false
 
         public init(signerCert: Data, chain: [Data]? = nil, signerName: String? = nil, reason: String? = nil,
                     claimedRole: String? = nil, signingTime: Date? = nil, docId: String? = nil,
@@ -74,7 +82,9 @@ public enum EidPades {
 
     /// Visible signature placement (Go `pades.Appearance`, APPEARANCE_SPEC.md §1). Points, from the bottom-left corner
     /// of the page's CropBox (else MediaBox) as DISPLAYED (after /Rotate); x to the right, y up; rounded to 0.01 pt.
-    /// Height ≥ 45 pt (QR), else REQUEST_INVALID.
+    /// Height ≥ 45 pt (QR), else REQUEST_INVALID. The signer certificate alone picks the stamp: an e-Seal certificate
+    /// (not a CA; keyUsage nonRepudiation without digitalSignature; no EKU purpose) draws the organisation seal stamp
+    /// (name, «eID Mongolia-аар тамгалсан» / "Sealed with eID Mongolia", date — no QR), every other the citizen stamp.
     public struct SignatureAppearance: Sendable, Equatable {
         /// Input document page, 1-based (an explicit number is kept as is); 0 = the input's last page that is not an eID
         /// verify page — neither this prepare's verify page nor earlier revisions' ones count (PLACEMENT_SPEC §1a).
@@ -246,17 +256,11 @@ public enum EidPades {
         let inHex = Crypto.hex(Crypto.sha256(doc))
         let fileName = cleanFileName(o.fileName ?? "")
 
-        let (newDoc, revIndex) = try Prechecks.inspect(doc, issuers: EidChain.issuers + [chain[0]])
-        var docID = o.docId ?? ""
-        if !newDoc, let fromPage = Prechecks.docIDFromPage(doc) {
-            if !docID.isEmpty, docID != fromPage {
-                throw EidPadesError(code: .requestInvalid, message: "docId differs from the document's page")
-            }
-            docID = fromPage
-        }
-        if newDoc, docID.isEmpty {
-            do { docID = try randomUUID() } catch { throw EidPadesError(code: .internal, message: "uuid: \(error)") }
-        }
+        let (newDoc, revIndex, seals) = try Prechecks.inspect(doc, issuers: EidChain.issuers + [chain[0]])
+        let seal = X509Cert.isSealCertificate(der: cert.raw)
+        // A QR stamp: the citizen stamp (§3) or the e-Seal stamp with QR (§6.5).
+        let drawsQR = o.appearance != nil && (!seal || o.sealQR)
+        let docID = try resolveDocID(doc, newDoc: newDoc, seals: seals, given: o.docId ?? "")
         let hasPage = newDoc && o.verifyPage
         var base = doc
         var pageHex = ""
@@ -277,7 +281,9 @@ public enum EidPades {
         }
         var name = o.signerName ?? ""
         if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { name = CMS.signerDisplayName(cert) }
-        let visible = try o.appearance.map { try visibleSpec(doc, $0, o, name: name, now: now, docID: docID, revIndex: revIndex) }
+        let visible = try o.appearance.map {
+            try visibleSpec(doc, $0, o, name: name, now: now, docID: docID, revIndex: revIndex, seal: seal, qr: drawsQR)
+        }
         // visible.page counts the input's pages; a verify page added in front shifts them by one in base (PLACEMENT_SPEC §1b).
         var onBase = visible
         if hasPage, first { onBase?.page += 1 }
@@ -456,8 +462,9 @@ public enum EidPades {
                     throw fail("the new signature does not verify")
                 }
                 found = true
-            } else if let der = GeregeEIDPades.PriorSignature.contentsDER(out, br), br.count == 4, br[2] + br[3] <= out.count {
-                prior.append((der, br[2] + br[3]))
+            } else if let der = GeregeEIDPades.PriorSignature.contentsDER(out, br),
+                      let end = GeregeEIDPades.PriorSignature.revisionEnd(br, count: signed.count) {  // sliced from `signed`
+                prior.append((der, end))
             }
         }
         guard found, count == st.revIndex else { throw fail("signature count \(count), want \(st.revIndex)") }
@@ -481,11 +488,34 @@ public enum EidPades {
         }
     }
 
+    /// Go `resolveDocID` (APPEARANCE_SPEC.md §6.6). Unsigned: `given`, else random. Signed: (1) the verify-page link;
+    /// (2) else the earliest marked stamp of a checked e-Seal signature (`Prechecks.docIDFromStamps`; read error →
+    /// PDF_INVALID); a found docId ≠ `given` → REQUEST_INVALID; (3) else `given` (may be empty — never random on a signed
+    /// document: the CA rejects a rev > 1 registration of an unknown docId, so its QR could never resolve).
+    static func resolveDocID(_ doc: [UInt8], newDoc: Bool, seals: [Int: Int], given: String) throws -> String {
+        if newDoc {
+            if !given.isEmpty { return given }
+            do { return try randomUUID() } catch { throw EidPadesError(code: .internal, message: "uuid: \(error)") }
+        }
+        var found = Prechecks.docIDFromPage(doc) ?? ""
+        if found.isEmpty {
+            do { found = try Prechecks.docIDFromStamps(doc, seals: seals) ?? "" } catch {
+                throw EidPadesError(code: .pdfInvalid, message: "PDF could not be parsed (signature stamp)")
+            }
+        }
+        if !found.isEmpty, !given.isEmpty, given != found {
+            throw EidPadesError(code: .requestInvalid, message: "docId differs from the document's verify page / stamp")
+        }
+        return found.isEmpty ? given : found
+    }
+
     /// Go `visibleSpec`: page (0 → the last page that is not an eID verify page, PLACEMENT_SPEC §1a), h100, language, +08 date, verify URL.
+    /// `seal` (the signer certificate is an e-Seal certificate, APPEARANCE_SPEC.md §6.1) → the seal stamp: with `qr` the
+    /// QR seal stamp (§6.5), else the QR-less one (§6.2, no URL). `qr` needs a docId (REQUEST_INVALID without one).
     static func visibleSpec(_ doc: [UInt8], _ a: SignatureAppearance, _ o: PrepareOptions, name: String, now: Date,
-                            docID: String, revIndex: Int) throws -> Appearance.Visible {
-        guard !docID.isEmpty else {
-            throw EidPadesError(code: .requestInvalid, message: "appearance: docId required (the document has no verify page)")
+                            docID: String, revIndex: Int, seal: Bool, qr: Bool) throws -> Appearance.Visible {
+        guard !docID.isEmpty || !qr else {
+            throw EidPadesError(code: .requestInvalid, message: "appearance: docId required (the document has no verify page or QR stamp)")
         }
         let last: Int, n: Int
         do { (last, n) = try Appearance.defaultStampPage(doc, verifyURI: Prechecks.verifyURLPrefix + docID) } catch {
@@ -502,8 +532,8 @@ public enum EidPades {
             w: Appearance.round100(a.width), h: Appearance.round100(a.height),
             name: name.trimmingCharacters(in: .whitespacesAndNewlines), role: o.claimedRole ?? "",
             lang: a.lang?.nilIfEmpty ?? o.lang?.nilIfEmpty ?? "mn",
-            date: f.string(from: now) + " (+08)", url: Prechecks.verifyURLPrefix + docID + "/" + String(revIndex),
-            exact: a.exact)
+            date: f.string(from: now) + " (+08)", url: qr ? Prechecks.verifyURLPrefix + docID + "/" + String(revIndex) : "",
+            exact: a.exact, seal: seal)
     }
 
     static func parseRoots(_ ders: [Data]?) throws -> [X509Cert] {

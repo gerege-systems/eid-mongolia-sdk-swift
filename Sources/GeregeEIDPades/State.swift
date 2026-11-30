@@ -94,7 +94,9 @@ struct State: Codable {
         var s = try JSONDecoder().decode(State.self, from: Data(b[(p + 4)..<(p + 4 + n)]))
         s.pdf = Array(b[(p + 4 + n)...])
         guard Crypto.hex(Crypto.sha256(s.pdf)) == s.preparedSha256 else { throw DERError("prepared PDF hash mismatch") }
-        guard !s.signedAttrs.isEmpty, !s.signerCert.isEmpty, !s.pdf.isEmpty, s.revIndex >= 1, s.byteRange.count == 4 else {
+        // ByteRange values bounded by the PDF (the state is opaque but persisted outside: no sum may overflow later).
+        guard !s.signedAttrs.isEmpty, !s.signerCert.isEmpty, !s.pdf.isEmpty, s.revIndex >= 1, s.byteRange.count == 4,
+              s.byteRange.allSatisfy({ $0 >= 0 && $0 <= s.pdf.count }) else {
             throw DERError("state incomplete")
         }
         return s

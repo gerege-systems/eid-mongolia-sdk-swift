@@ -21,10 +21,12 @@ enum Appearance {
         var lang: String
         /// «YYYY-MM-DD HH:MM (+08)»
         var date: String
-        /// https://ca.eidmongolia.mn/verify/<docID>/<revIndex>
+        /// https://ca.eidmongolia.mn/verify/<docID>/<revIndex>; empty with `seal` = the QR-less seal stamp (§6.2).
         var url: String
         /// PLACEMENT_SPEC §6a: never move the stamp; the scan only reports `.overlap`.
         var exact = false
+        /// Organisation seal stamp (APPEARANCE_SPEC.md §6): only when the signer certificate is an e-Seal certificate.
+        var seal = false
     }
 
     struct Params {
@@ -32,6 +34,9 @@ enum Appearance {
         var w, h: Int
         var rotate: Int
         var name, role, lang, date, url: String
+        /// Seal stamp (§6): `sealLabels`, never a role line; `url` empty → QR-less (§6.2), else the citizen stamp's
+        /// layout (§3: QR, /EIDVerify) with the seal label (§6.5).
+        var seal = false
     }
 
     static let pad = 400, gap = 400, minModule = 100
@@ -43,6 +48,12 @@ enum Appearance {
     static let labels: [String: String] = [
         "mn": "eID Mongolia-аар зурсан",
         "en": "Signed with eID Mongolia",
+    ]
+
+    /// Seal stamp label line (APPEARANCE_SPEC.md §6.2).
+    static let sealLabels: [String: String] = [
+        "mn": "eID Mongolia-аар тамгалсан",
+        "en": "Sealed with eID Mongolia",
     ]
 
     /// pt → h100: floor(v × 100 + 0.5).
@@ -71,9 +82,12 @@ enum Appearance {
 
     private struct Line { let font, size: Int; let color, text: String }
 
-    /// Form XObject content stream (APPEARANCE_SPEC.md §3).
+    /// Form XObject content stream (APPEARANCE_SPEC.md §3; seal stamp §6.2, or §6.5 with a URL).
     static func content(_ p: Params) throws -> String {
-        guard let label = labels[p.lang] else { throw Failure("lang \(p.lang)") }
+        if p.seal && p.url.isEmpty { return try sealContent(p) }
+        var p = p
+        if p.seal { p.role = "" }  // §6.5: the citizen stamp exactly, with the seal label and no role line
+        guard let label = (p.seal ? sealLabels : labels)[p.lang] else { throw Failure("lang \(p.lang)") }
         guard VerifyPage.asciiURL(p.url) else { throw Failure("URL is not ASCII") }
         guard p.w > 0, p.h > 0, p.w <= maxSide, p.h <= maxSide else { throw Failure("size") }
         let m: [[Bool]]
@@ -122,6 +136,41 @@ enum Appearance {
         }
         if !cm.isEmpty { w.op("Q") }
         w.op("EMC")
+        return w.ops
+    }
+
+    /// Go `sealContent` (APPEARANCE_SPEC.md §6.2): the citizen stamp's frame, fonts and line rules without the QR, the
+    /// /EIDVerify marked content and the role line; the text starts at x = pad and uses the full inner width W − 2·pad.
+    static func sealContent(_ p: Params) throws -> String {
+        guard let label = sealLabels[p.lang] else { throw Failure("lang \(p.lang)") }
+        guard p.w > 0, p.h > 0, p.w <= maxSide, p.h <= maxSide else { throw Failure("size") }
+        var p = p
+        p.role = ""
+        let tw = p.w - 2 * pad
+        let w = VerifyPage.Writer(reg: try VerifyPage.Font.regular.get(), bld: try VerifyPage.Font.bold.get())
+        var lines: [Line]?
+        var f = maxSize
+        while f >= minSize, lines == nil, tw > 0 {
+            lines = layout(w, p, label, f, tw)
+            f -= 1
+        }
+        guard let lines else { throw Failure("too small (text does not fit)") }
+        let total = lines.reduce(0) { $0 + $1.size * leading }
+        let cm = try rotation(p.rotate, p.w, p.h).cm
+        if !cm.isEmpty {
+            w.op("q")
+            w.op(cm)
+        }
+        w.op("\(VerifyPage.colOK) RG")
+        w.op("1 w")
+        w.op("0.5 0.5 \(num100(p.w - 100)) \(num100(p.h - 100)) re S")
+        var cursor = p.h - pad - (p.h - 2 * pad - total) / 2
+        for l in lines {
+            cursor -= l.size * leading
+            w.op("\(l.color) rg")
+            w.op("BT /F\(l.font) \(l.size) Tf \(num100(pad)) \(num100(cursor + l.size * descent)) Td \(w.glyphHex(l.font, l.text)) Tj ET")
+        }
+        if !cm.isEmpty { w.op("Q") }
         return w.ops
     }
 
@@ -297,15 +346,21 @@ enum Appearance {
     }
 
     /// Go `isVerifyPage`: /Annots (first 10 000) holds a /Link whose /A is `/S /URI` with /URI byte-equal to verifyURI.
-    /// Anything unreadable → false (a content page).
+    /// Go reads the whole list under one recover(): an unreadable annotation ends the scan with false for the page (a
+    /// content page) — even when a later annotation is the verify link. Non-matching entries are skipped.
     static func isVerifyPage(_ r: PdfReader, _ page: PdfDict, verifyURI: String) -> Bool {
         guard let annots = (try? r.resolve(page["Annots"]))?.array else { return false }
         let want = Array(verifyURI.utf8)
-        for e in annots.prefix(10_000) {
-            guard let a = (try? r.resolve(e))?.dict, (try? r.resolve(a["Subtype"]))?.nameValue == "Link",
-                  let act = (try? r.resolve(a["A"]))?.dict, (try? r.resolve(act["S"]))?.nameValue == "URI",
-                  case .string(let u) = (try? r.resolve(act["URI"])) ?? .null else { continue }
-            if u == want { return true }
+        do {
+            for e in annots.prefix(10_000) {
+                guard case .dict(let a) = try r.resolve(e), try r.resolve(a["Subtype"]).nameValue == "Link" else { continue }
+                if case .dict(let act) = try r.resolve(a["A"]), try r.resolve(act["S"]).nameValue == "URI",
+                   case .string(let u) = try r.resolve(act["URI"]), u == want {
+                    return true
+                }
+            }
+        } catch {
+            return false
         }
         return false
     }

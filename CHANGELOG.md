@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.11.0 — 2026-12-01
+
+### Added — байгууллагын тамганы харагдах дардас (e-Seal гэрчилгээ + `appearance`)
+
+- `PrepareOptions.signerCert` нь e-Seal гэрчилгээ (CA биш; keyUsage-д nonRepudiation байгаа, digitalSignature алга;
+  extendedKeyUsage алга эсвэл хоосон) бөгөөд `appearance` өгсөн бол `prepare` иргэний дардасны оронд **тамганы
+  дардас** зурна (Go `APPEARANCE_SPEC.md` §6): QR, холбоос, үүрэг үгүй — байгууллагын нэр, «eID Mongolia-аар
+  тамгалсан» / "Sealed with eID Mongolia", огноо (+08). Ижил widget, фонт, байрлал. docId шаардахгүй.
+- Бусад бүх гэрчилгээнд иргэний дардас байт-ижил (өмнөх golden-ууд өөрчлөгдөөгүй). Шинэ public API үгүй.
+- Golden = Go reference `v0.30.0` (golden v12: `seal-visible`, `seal-visible-en`, `seal-visible-third`).
+- Анхаар: Go SDK v0.30.0 / TS SDK 0.48.0-аас өмнөх шалгагч харагдах тамганы дардастай PDF-ийн өмнөх гарын үсгүүдийг
+  «өөрчлөгдсөн» гэж мэдээлнэ.
+
+### Changed — QR-тэй тамгатай баримтад иргэн зурахад тамганы docId-г дахин ашиглана (Go SDK v0.31.0)
+
+- `prepare` гарын үсэгтэй баримтын docId-г Go reference-ийн дарааллаар тогтооно: (1) verify хуудасны холбоос;
+  (2) эс бөгөөс шалгагдсан e-Seal гарын үсгийн хамгийн эрт зурсан QR-тэй дардас; (3) эс бөгөөс `PrepareOptions.docId`.
+  Гарын үсэгтэй баримтад санамсаргүй docId үүсгэхээ больсон.
+- Баримтаас олдсон docId-тай зөрөх `docId` дамжуулбал `REQUEST_INVALID` (үл харагдах гарын үсэгт ч); уншигдахгүй
+  тамганы дардас → `PDF_INVALID`.
+- Golden = Go reference `pades-golden-v13` (v12-ийн бүх тохиолдол байт-ижил, 7 шинэ тохиолдол). Шинэ public API үгүй.
+
+### Security — хортой PDF-ээр процесс унах, гацах замуудыг хаасан
+
+- PDF-ээс уншсан offset, урт бүрийг (`startxref`, `/Prev`, `/XRefStm`, xref мөр, stream-ийн `/Length`, object stream-ийн
+  `/First` ба гишүүний offset, ByteRange, PNG predictor-ийн параметр) ашиглахаас өмнө файлын хэмжээтэй 64 битээр
+  харьцуулна. Өмнө нь хэт их эсвэл сөрөг утга Swift дээр процессыг унагаж, Kotlin дээр чимээгүй тайрагдаж байв.
+- `/Length` өөрийгөө эсвэл харилцан лавласан үеийн төгсгөлгүй рекурс; давхардсан dictionary түлхүүр (сүүлийнх ялна,
+  хожмын `null` өмнөхийг устгана); xref stream-ийн `/Index`-ийн хязгаар; классик xref хэсэг `start ≥ 0`,
+  `start + count ≤ 2^21`; object stream-ийн хязгаарууд Go reference-тэй ижил.
+- Уншигдахгүй annotation-тай хуудсыг verify хуудас гэж үзэхгүй. 2 ба түүнээс олон шүүлтүүртэй object stream, 128-аас олон
+  xref хэсэгтэй файлыг татгалзана (Go reference-тэй ижил).
+- Хадгалсан `prepare` төлөвийн ByteRange бэлтгэсэн PDF-ийн хэмжээнээс хэтэрвэл `complete` татгалзана.
+
 ## 0.10.1 — 2026-11-16
 
 ### Fix — CA гэрчилгээний OCSP руу шаардлагагүй үед хандахгүй (хариугүй responder `complete`-ийг гацаахаа больсон)

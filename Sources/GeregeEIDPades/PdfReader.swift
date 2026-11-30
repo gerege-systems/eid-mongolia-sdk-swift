@@ -20,9 +20,18 @@ final class PdfReader {
     let xrefIsStream: Bool
     private(set) var xref: [Int: XrefEntry] = [:]
     private var cache: [PdfRef: PdfObject] = [:]
+    /// Objects being parsed right now — re-entry guard (`object`): `3 0 obj <</Length 3 0 R>>` recursed without end.
+    private var loading = Set<PdfRef>()
+    static let maxLoading = 64
     private var objStmCache: [Int: (first: Int, offsets: [(Int, Int)], data: [UInt8])] = [:]
 
     var maxObjectID: Int { xref.keys.max() ?? 0 }
+
+    /// Object `id` with the generation its xref entry records (0 for an object-stream member or an unknown id).
+    func registeredRef(_ id: Int) -> PdfRef {
+        if case .offset(_, let g)? = xref[id] { return PdfRef(id: id, gen: g) }
+        return PdfRef(id: id, gen: 0)
+    }
 
     init(_ data: [UInt8]) throws {
         bytes = data
@@ -43,7 +52,9 @@ final class PdfReader {
             if first == nil { first = (dict, isStream) }
             // Hybrid file: the table's /XRefStm entries come right after the table's own.
             var merged = sectionEntries
-            if !isStream, let stmOff = dict["XRefStm"].intValue, !seen.contains(Int(stmOff)) {
+            // /XRefStm is a file offset like /Prev: outside the file it is ignored (a negative one reached the lexer).
+            if !isStream, let stmOff = dict["XRefStm"].intValue, stmOff >= 0, stmOff < Int64(data.count),
+               !seen.contains(Int(stmOff)) {
                 seen.insert(Int(stmOff))
                 if let (_, _, extra) = try? Self.readSection(data, at: Int(stmOff)) {
                     for (k, v) in extra where merged[k] == nil { merged[k] = v }
@@ -95,7 +106,10 @@ final class PdfReader {
                 lx.skipWhite()
                 guard let (w2, _) = lx.peekWord(at: lx.pos) else { throw PdfError("bad xref table") }
                 if w2 == "trailer" { _ = lx.word(); break }
-                guard let start = Int(lx.word() ?? ""), let count = Int(lx.word() ?? ""), count >= 0, count < 1 << 23 else {
+                // Every id below 2^21 (PRECHECKS #2b /Size cap; Android identical): Go's reader panics on a negative start
+                // and grows its table to any start — fail closed instead.
+                guard let start = Int(lx.word() ?? ""), let count = Int(lx.word() ?? ""), start >= 0, count >= 0,
+                      start <= Int(Structure.maxXrefSize), count <= Int(Structure.maxXrefSize) - start else {
                     throw PdfError("bad xref subsection")
                 }
                 for k in 0..<count {
@@ -130,9 +144,13 @@ final class PdfReader {
         }
         for pair in stride(from: 0, to: index.count, by: 2) {
             let start = index[pair], count = index[pair + 1]
+            // PRECHECKS #2b caps /Size at 2^21: a valid id is below it. A negative or hostile /Index (e.g. [0 67108864]
+            // over a small zlib bomb) must neither trap (`0..<count`, `start + k`) nor allocate one entry per row.
+            guard start >= 0, count >= 0 else { continue }
             for k in 0..<count {
                 guard p + rowLen <= raw.count else { break }
                 let type = field(w[0], def: 1), f2 = field(w[1], def: 0), f3 = field(w[2], def: 0)
+                guard start < Int(Structure.maxXrefSize) - k else { continue }
                 let id = start + k
                 guard out[id] == nil else { continue }
                 switch type {
@@ -157,6 +175,13 @@ final class PdfReader {
     func object(_ ref: PdfRef) throws -> PdfObject {
         if let hit = cache[ref] { return hit }
         guard let entry = xref[ref.id] else { return .null }
+        // A stream's /Length (or its object stream) may refer back to an object still being parsed — `3 0 obj
+        // <</Length 3 0 R>>` recursed until the stack overflowed (a crash, past every catch). Re-entry and chains deeper
+        // than 64 throw instead; the /Length lookup then falls back to scanning for endstream (Go's lazy /Length).
+        guard loading.count < Self.maxLoading, loading.insert(ref).inserted else {
+            throw PdfError("object \(ref.id) refers to itself")
+        }
+        defer { loading.remove(ref) }
         let obj: PdfObject
         switch entry {
         case .offset(let off, let gen):
@@ -198,11 +223,13 @@ final class PdfReader {
         var start = end
         if start < bytes.count, bytes[start] == 0x0D { start += 1 }
         if start < bytes.count, bytes[start] == 0x0A { start += 1 }
-        var length = -1
-        if let l = d["Length"].intValue { length = Int(l) }
-        else if case .ref(let r) = d["Length"], let l = try? resolve(.ref(r)).intValue { length = Int(l) }
-        if length >= 0, start + length <= bytes.count, Self.endstreamFollows(bytes, at: start + length) {
-            return .stream(d, start..<(start + length))
+        // /Length is attacker-controlled int64: compared in 64 bits against the bytes left before any Int arithmetic
+        // (`start + length` trapped on /Length 9223372036854775807).
+        var length: Int64 = -1
+        if let l = d["Length"].intValue { length = l }
+        else if case .ref(let r) = d["Length"], let l = try? resolve(.ref(r)).intValue { length = l }
+        if length >= 0, length <= Int64(bytes.count - start), Self.endstreamFollows(bytes, at: start + Int(length)) {
+            return .stream(d, start..<(start + Int(length)))
         }
         // Wrong /Length: up to "endstream".
         let key = Array("endstream".utf8)
@@ -239,16 +266,23 @@ final class PdfReader {
             let data = try decodedStream(s)
             var lx = PdfLexer(data)
             var offsets: [(Int, Int)] = []
+            // Go: `id, _ := readToken().(int64)` per pair — a non-integer (or out-of-range) token is 0 and the header scan
+            // stops at the end of the data; an unusable offset fails only the member that uses it (below), not the stream.
             for _ in 0..<n {
-                guard let oid = Int(lx.word() ?? ""), let o = Int(lx.word() ?? "") else { throw PdfError("bad object stream header") }
-                offsets.append((oid, o))
+                guard let w1 = lx.word(), let w2 = lx.word() else { break }
+                offsets.append((Int(w1) ?? 0, Int(w2) ?? 0))
             }
             objStmCache[stm] = (Int(first), offsets, data)
         }
         guard let entry = objStmCache[stm], index >= 0, index < entry.offsets.count, entry.offsets[index].0 == id else {
             throw PdfError("object \(id) not in object stream \(stm)")
         }
-        var lx = PdfLexer(entry.data, at: entry.first + entry.offsets[index].1)
+        // /First and the header offset are attacker-controlled: bounded before the sum (no overflow trap).
+        let off = entry.offsets[index].1
+        guard entry.first >= 0, entry.first <= entry.data.count, off >= 0, off <= entry.data.count - entry.first else {
+            throw PdfError("object \(id) offset outside object stream \(stm)")
+        }
+        var lx = PdfLexer(entry.data, at: entry.first + off)
         return try lx.parseObject()
     }
 
@@ -289,11 +323,16 @@ final class PdfReader {
             if predictor == 1 { return data }
             throw PdfError("unsupported predictor \(predictor)")
         }
-        let colors = Int(p["Colors"].intValue ?? 1), bpc = Int(p["BitsPerComponent"].intValue ?? 8)
-        let columns = Int(p["Columns"].intValue ?? 1)
-        let bpp = max(1, colors * bpc / 8)
-        let rowLen = (colors * bpc * columns + 7) / 8
+        let colors = p["Colors"].intValue ?? 1, bpc = p["BitsPerComponent"].intValue ?? 8
+        let columns = p["Columns"].intValue ?? 1
+        // Bounded before multiplying (attacker int64s overflowed `colors * bpc * columns`).
+        guard (1...256).contains(colors), (1...32).contains(bpc), columns >= 1, columns <= 1 << 26 else {
+            throw PdfError("bad predictor parameters")
+        }
+        let bpp = max(1, Int(colors * bpc) / 8)
+        let rowLen = Int((colors * bpc * columns + 7) / 8)
         guard rowLen > 0 else { throw PdfError("bad predictor parameters") }
+        if rowLen >= data.count { return [] }  // no complete row (no row buffer allocated for a hostile /Columns)
         var out: [UInt8] = []
         out.reserveCapacity(data.count)
         var prev = [UInt8](repeating: 0, count: rowLen)

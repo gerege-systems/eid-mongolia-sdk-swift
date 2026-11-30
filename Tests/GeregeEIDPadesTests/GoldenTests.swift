@@ -76,6 +76,10 @@ final class GoldenTests: XCTestCase {
         }
         var name: String
         var input: String
+        /// golden v12: "seal" = pki/seal.pem (e-Seal certificate → seal stamp, APPEARANCE_SPEC.md §6); absent = citizen.
+        var signer: String?
+        /// golden v13: the e-Seal stamp WITH the QR (APPEARANCE_SPEC.md §6.5) — the internal `PrepareOptions.sealQR`.
+        var sealQr: Bool?
         var prepare: Prep
         var expect: Expect
     }
@@ -135,9 +139,11 @@ final class GoldenTests: XCTestCase {
         let chain = [try certDER("04"), try certDER("03"), try certDER("02")]
         let root = try certDER("root")
         let citizen = try certDER("citizen")
+        let sealCert = try certDER("seal")
         var outputs: [String: Data] = [:]
-        var full = 0, skipped: [String] = []
+        var full = 0, skipped: [String] = [], sealed: [String] = []
         for c in m.cases {
+            let signerCert = c.signer == "seal" ? sealCert : citizen
             let input: Data
             if c.input.hasPrefix("case:") {
                 guard let prev = outputs[String(c.input.dropFirst(5))] else { skipped.append(c.name); continue }
@@ -146,14 +152,15 @@ final class GoldenTests: XCTestCase {
                 input = Data(try file(c.input))
             }
             if let want = c.expect.inputSha256 { XCTAssertEqual(Crypto.hex(Crypto.sha256([UInt8](input))), want, c.name) }
-            let o = EidPades.PrepareOptions(
-                signerCert: citizen, chain: chain, reason: c.prepare.reason, claimedRole: c.prepare.claimedRole,
+            var o = EidPades.PrepareOptions(
+                signerCert: signerCert, chain: chain, reason: c.prepare.reason, claimedRole: c.prepare.claimedRole,
                 signingTime: m.signingTime, docId: c.prepare.docId, verifyPage: c.prepare.verifyPage ?? false,
                 fileName: c.prepare.fileName, lang: c.prepare.lang,
                 appearance: c.prepare.appearance.map {
                     EidPades.SignatureAppearance(page: $0.page ?? 0, x: $0.x, y: $0.y, width: $0.width, height: $0.height,
                                                  lang: $0.lang, exact: $0.exact ?? false)
                 }, verifyPagePosition: c.prepare.verifyPagePosition)
+            o.sealQR = c.sealQr ?? false
             // suggestPlacement (PLACEMENT_SPEC §6b) field-for-field, before prepare (Go golden_test order).
             var suggestion: EidPades.PlacementSuggestion?
             if let a = o.appearance {
@@ -228,10 +235,11 @@ final class GoldenTests: XCTestCase {
                     return revisions(prev.input) + [prev.expect.sigRevSha256 ?? ""]
                 }
                 XCTAssertEqual(done.priorRevisionSha256, revisions(c.input), "\(c.name) priorRevision")
-                XCTAssertEqual(done.signerCert, citizen, c.name)
+                XCTAssertEqual(done.signerCert, signerCert, c.name)
                 try checkRegistration(done, c)
                 outputs[c.name] = done.pdf
                 full += 1
+                if c.signer == "seal" { sealed.append(c.name) }
             } catch let e as EidPadesError {
                 XCTAssertEqual(e.code.rawValue, c.expect.error, "\(c.name): \(e.message)")
             }
@@ -245,6 +253,106 @@ final class GoldenTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(m.cases.filter { $0.prepare.appearance?.exact == true }.count, 5)
         XCTAssertEqual(full, m.cases.filter { $0.expect.error == nil }.count, "every non-error case must complete byte-identically")
         XCTAssertTrue(skipped.isEmpty)
+        // golden v12/v13 (APPEARANCE_SPEC.md §6): the QR-less and the QR seal-stamp cases completed byte-identically.
+        XCTAssertEqual(sealed, ["seal-visible", "seal-visible-en", "seal-visible-third", "seal-qr-visible", "seal-qr-visible-en",
+                                "seal-qr-rotated90", "citizen-then-seal-qr", "seal-qr-then-seal-qr"])
+
+        // Visible on a signed document without a verify page (no docId): the citizen stamp needs the verify URL →
+        // REQUEST_INVALID; the seal stamp has no URL → prepared (Go visibleSpec).
+        let noPage = try XCTUnwrap(outputs["quartz-pdf13-nopage"], "quartz-pdf13-nopage output")
+        let vis = EidPades.SignatureAppearance(x: 36, y: 36, width: 220, height: 64)
+        XCTAssertThrowsError(try EidPades.prepare(pdf: noPage, options: EidPades.PrepareOptions(
+            signerCert: citizen, chain: chain, signingTime: m.signingTime, appearance: vis)), "citizen visible without docId") { e in
+            XCTAssertEqual((e as? EidPadesError)?.code, .requestInvalid)
+        }
+        let sp = try EidPades.prepare(pdf: noPage, options: EidPades.PrepareOptions(
+            signerCert: sealCert, chain: chain, signingTime: m.signingTime, appearance: vis))
+        XCTAssertEqual(sp.docId, "", "seal visible without docId")
+        XCTAssertNotNil(sp.placement, "seal visible without docId")
+        try checkDocIDRule(outputs, citizen: citizen, chain: chain, signingTime: m.signingTime)
+    }
+
+    /// APPEARANCE_SPEC.md §6.6 (Go TestResolveDocID / TestDocIDFromStamps*) on the golden outputs: the docId of a QR seal
+    /// stamp is reused, also for an invisible signature; a different docId → REQUEST_INVALID; a QR-less seal yields none;
+    /// a wrong marker rev, a non-e-Seal source, a borrowed `/V` (2 widgets) → no candidate; an unreadable /AP of the
+    /// single-widget candidate → PDF_INVALID.
+    func checkDocIDRule(_ outputs: [String: Data], citizen: Data, chain: [Data], signingTime: Date) throws {
+        let sealQR = [UInt8](try XCTUnwrap(outputs["seal-qr-visible"]))
+        let sealV12 = [UInt8](try XCTUnwrap(outputs["seal-visible"]))
+        let docA = "8c9d0e1f-2a3b-4c4d-8e5f-6a7b8c9d0e1f"
+        func prep(_ doc: [UInt8], docId: String? = nil, visible: Bool = false) throws -> EidPades.Prepared {
+            try EidPades.prepare(pdf: Data(doc), options: EidPades.PrepareOptions(
+                signerCert: citizen, chain: chain, signingTime: signingTime, docId: docId,
+                appearance: visible ? EidPades.SignatureAppearance(x: 340, y: 36, width: 220, height: 64) : nil))
+        }
+        func code(_ f: () throws -> Any) -> EidPadesError.Code? {
+            do { _ = try f(); return nil } catch { return (error as? EidPadesError)?.code }
+        }
+        XCTAssertEqual(try prep(sealQR).docId, docA, "invisible after a QR seal reuses its docId")
+        XCTAssertEqual(try prep(sealQR, docId: docA).docId, docA)
+        XCTAssertEqual(code { try prep(sealQR, docId: "00000000-0000-4000-8000-000000000000") }, .requestInvalid)
+        XCTAssertEqual(try prep(sealV12).docId, "", "QR-less seal: nothing found, no random docId")
+        XCTAssertEqual(code { try prep(sealV12, visible: true) }, .requestInvalid, "citizen QR needs a docId")
+
+        let r = try PdfReader(sealQR)
+        let sig = try XCTUnwrap(Prechecks.signatureObjects(r).first).id
+        XCTAssertEqual(try Prechecks.docIDFromStamps(sealQR, seals: [sig: 1]), docA)
+        XCTAssertNil(try Prechecks.docIDFromStamps(sealQR, seals: [:]), "no e-Seal source (citizen-only)")
+        XCTAssertNil(try Prechecks.docIDFromStamps(sealQR, seals: [sig: 2]), "marker rev ≠ position")
+        XCTAssertNil(try Prechecks.docIDFromStamps(sealQR, seals: [sig + 1000: 1]), "not the signature")
+
+        // The widget (own /FT /Sig, /V → sig) and an incremental update helper (classic xref section, /Prev chain).
+        let widget = try XCTUnwrap(r.xref.keys.sorted().first { id in
+            guard case .dict(let d)? = try? r.object(r.registeredRef(id)), case .ref(let v) = d["V"] else { return false }
+            return v.id == sig
+        })
+        func append(_ objs: [(Int, String)], extraXref: [(Int, Int)] = []) throws -> [UInt8] {
+            guard case .ref(let root) = r.trailer["Root"] else { throw XCTSkip("Root") }
+            var out = sealQR + Array("\n".utf8)
+            var rows: [(Int, Int)] = extraXref
+            for (id, body) in objs {
+                rows.append((id, out.count))
+                out += Array("\(id) 0 obj\n\(body)\nendobj\n".utf8)
+            }
+            let xref = out.count
+            var t = "xref\n"
+            for (id, off) in rows.sorted(by: { $0.0 < $1.0 }) {
+                t += "\(id) 1\n" + String(format: "%010d 00000 n \n", off)
+            }
+            let size = max(r.maxObjectID, rows.map { $0.0 }.max() ?? 0) + 1
+            t += "trailer\n<< /Size \(size) /Root \(root.id) \(root.gen) R /Prev \(r.startXref) >>\nstartxref\n\(xref)\n%%EOF\n"
+            return out + Array(t.utf8)
+        }
+        let next = r.maxObjectID + 1
+        let borrowed = try append([(next, "<< /FT /Sig /V \(sig) 0 R >>")])
+        XCTAssertNil(try Prechecks.docIDFromStamps(borrowed, seals: [sig: 1]), "two widgets for one signature")
+        XCTAssertEqual(try prep(borrowed).docId, "", "borrowed /V: no docId hint")
+        // The widget redefined with /AP pointing at an object whose xref offset is not an object → PDF_INVALID.
+        let broken = try append([(widget, "<< /FT /Sig /V \(sig) 0 R /AP \(next) 0 R >>")], extraXref: [(next, 1)])
+        XCTAssertThrowsError(try Prechecks.docIDFromStamps(broken, seals: [sig: 1]))
+        XCTAssertEqual(code { try prep(broken) }, .pdfInvalid)
+
+        // The stamp stream's /Length as Go reads it (`Key("Length").Int64()`): missing, real, non-integer or negative →
+        // 0 bytes → no candidate (not an error); larger than the data → the bytes there are.
+        guard case .dict(let wd) = try r.object(r.registeredRef(widget)), case .dict(let ap) = try r.resolve(wd["AP"]),
+              case .ref(let form) = ap["N"] else { return XCTFail("widget /AP /N") }
+        let marker = "/EIDVerify <</URL (https://ca.eidmongolia.mn/verify/\(docA)/1)>> BDC\nEMC\n"
+        func stamp(_ length: String) throws -> String? {
+            let d = try append([(form.id, "<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] \(length) >>\nstream\n\(marker)endstream")])
+            return try Prechecks.docIDFromStamps(d, seals: [sig: 1])
+        }
+        XCTAssertEqual(try stamp("/Length \(marker.utf8.count)"), docA)
+        XCTAssertEqual(try stamp("/Length 999999"), docA, "longer than the data")
+        for l in ["", "/Length 99.0", "/Length -5", "/Length (x)", "/Length 9223372036854775807", "/Length 4294967299"] {
+            let want: String? = l.hasSuffix("807") || l.hasSuffix("299") ? docA : nil
+            XCTAssertEqual(try stamp(l), want, l)
+        }
+
+        // complete's prior-signature collection on a signed document: the real signature, and a hostile appended
+        // ByteRange near Int.max neither traps nor counts.
+        XCTAssertEqual(Prechecks.priorSignatures(sealQR, excluding: []).count, 1)
+        let hostile = try append([(next, "<< /Type /Sig /ByteRange [0 10 20 9223372036854775807] /Contents <3000> >>")])
+        XCTAssertEqual(Prechecks.priorSignatures(hostile, excluding: []).count, 1)
     }
 
     /// `Completed.registration` = Go `pades.Registration`: fileName from prepare, pageSha256 only for revIndex 1, prior

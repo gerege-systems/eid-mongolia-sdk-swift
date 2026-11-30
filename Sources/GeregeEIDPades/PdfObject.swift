@@ -77,9 +77,16 @@ indirect enum PdfObject {
 /// Tokeniser/parser over the file bytes.
 struct PdfLexer {
     let b: [UInt8]
-    var pos: Int
+    /// Always within 0…b.count: a position from the file (startxref, /Prev, /XRefStm, xref offsets) outside it reads as
+    /// end of data instead of indexing out of range (a trap no `try?` catches).
+    var pos: Int {
+        didSet { if pos < 0 || pos > b.count { pos = b.count } }
+    }
 
-    init(_ bytes: [UInt8], at pos: Int = 0) { b = bytes; self.pos = pos }
+    init(_ bytes: [UInt8], at pos: Int = 0) {
+        b = bytes
+        self.pos = pos >= 0 && pos <= bytes.count ? pos : bytes.count
+    }
 
     static func isWhite(_ c: UInt8) -> Bool { c == 0 || c == 9 || c == 10 || c == 12 || c == 13 || c == 32 }
     static func isDelim(_ c: UInt8) -> Bool {
@@ -102,6 +109,7 @@ struct PdfLexer {
 
     /// A bare keyword / number token (regular characters) without consuming it.
     func peekWord(at p: Int) -> (String, Int)? {
+        guard p >= 0, p <= b.count else { return nil }
         var i = p
         while i < b.count, Self.isWhite(b[i]) { i += 1 }
         let s = i
@@ -154,7 +162,9 @@ struct PdfLexer {
                         throw PdfError("dictionary key is not a name at \(pos)")
                     }
                     let value = try parseObject(depth: depth + 1)
-                    if !value.isNull { d.entries[key] = value }   // null value = absent key (ISO 32000-1 §7.3.7)
+                    // null value = absent key (ISO 32000-1 §7.3.7); the last duplicate wins (Go map), so a later null
+                    // removes an earlier value — `/Filter /FlateDecode /Filter null` is unfiltered for every SDK.
+                    if value.isNull { d.entries[key] = nil } else { d.entries[key] = value }
                 }
                 return .dict(d)
             }

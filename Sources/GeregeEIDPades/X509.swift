@@ -202,6 +202,56 @@ struct X509Cert: Equatable {
 
     func validAt(_ t: Date) -> Bool { notBefore <= t && t <= notAfter }
 
+    /// Go `eid.IsSealCertificate` = APPEARANCE_SPEC.md §6.1 — selects the seal stamp. Read from the certificate DER
+    /// (same walk as Android `Cert.isSealCertificate`): not a CA (basicConstraints absent or cA FALSE); a keyUsage
+    /// extension with bit 1 (nonRepudiation) set and bit 0 (digitalSignature) clear — only bits 0–8 are read, like Go;
+    /// no EKU purpose (extendedKeyUsage absent or an empty SEQUENCE). Anything malformed (bad DER, trailing bytes, a
+    /// duplicated extension — which Go's parser rejects) → false, i.e. the citizen stamp.
+    static func isSealCertificate(der: [UInt8]) -> Bool {
+        (try? sealRule(der)) ?? false
+    }
+
+    private static func sealRule(_ der: [UInt8]) throws -> Bool {
+        let cert = try DER.parse(der).expect(0x30)
+        guard cert.raw.count == der.count else { return false }
+        let tbs = try cert.child(0).expect(0x30)
+        guard let extWrap = try tbs.children().first(where: { $0.tag == 0xA3 }) else { return false }
+        let wrapped = try extWrap.children()
+        guard wrapped.count == 1 else { return false }
+        var seen = Set<String>()
+        var kuSeal = false
+        for ext in try wrapped[0].expect(0x30).children() {
+            let p = try ext.expect(0x30).children()
+            guard p.count == 2 || p.count == 3, let oid = p[0].oid, p.count == 2 || p[1].tag == 0x01,
+                  p[p.count - 1].tag == 0x04, seen.insert(oid).inserted else { return false }
+            let value = p[p.count - 1].value
+            let inner = try DER.parse(value)
+            guard inner.raw.count == value.count else { return false }
+            switch oid {
+            case OID.basicConstraints:
+                // BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER OPTIONAL }
+                let kids = try inner.expect(0x30).children()
+                if let b = kids.first, b.tag == 0x01 {
+                    guard b.value.count == 1, let v = b.value.first, v == 0x00 || v == 0xFF else { return false }
+                    if v == 0xFF { return false }
+                }
+            case OID.keyUsage:
+                // KeyUsage ::= BIT STRING — first octet = unused bits (≤ 7; 0 when there are no bits).
+                let bs = try inner.expect(0x03).contents
+                guard let unused = bs.first, unused <= 7, bs.count > 1 || unused == 0 else { return false }
+                let bits = Array(bs.dropFirst())
+                let bit = { (i: Int) -> Bool in i / 8 < bits.count && bits[i / 8] & (UInt8(0x80) >> UInt8(i % 8)) != 0 }
+                kuSeal = bit(1) && !bit(0)
+            case OID.extKeyUsage:
+                // ExtKeyUsageSyntax ::= SEQUENCE OF KeyPurposeId — any element is a purpose.
+                guard try inner.expect(0x30).children().isEmpty else { return false }
+            default:
+                break
+            }
+        }
+        return kuSeal
+    }
+
     /// Serial in lower-case hex without leading zeros (Go `SerialNumber.Text(16)`) — errors name certificates by
     /// serial, never by CN (the citizen's name is PII).
     var serialRef: String {

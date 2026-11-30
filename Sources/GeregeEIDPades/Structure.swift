@@ -17,9 +17,11 @@ enum Structure {
     static let maxObjStmBytes = 32 << 20    // all inflated object streams together (zip bomb)
     static let maxXrefSize: Int64 = 1 << 21
     static let maxObjStmChain = 64
+    static let maxXrefSections: Int64 = 128     // xref /Prev chain
+    static let maxObjStmWork: Int64 = 1 << 30   // Σ object-stream header pairs × data length (member lookup work)
 
     static func check(_ doc: [UInt8]) throws {
-        var s = Scan(budget: scanFactor * doc.count + (1 << 20), inflateLeft: maxObjStmBytes, encrypted: hasEncryptRef(doc))
+        var s = Scan(budget: scanFactor * doc.count + (1 << 20), inflateLeft: maxObjStmBytes)
         for kw in [Array("obj".utf8), Array("trailer".utf8)] {
             var k = 0
             while let at = find(kw, in: doc, from: k) {
@@ -28,10 +30,11 @@ enum Structure {
                 // The keyword stands alone (`endobj`, `objx` are other keywords).
                 if at > 0, !isSpace(doc[at - 1]), !isDelim(doc[at - 1]) { continue }
                 if end < doc.count, !isSpace(doc[end]), !isDelim(doc[end]) { continue }
+                s.fromTrailer = kw == Array("trailer".utf8)
                 try s.object(doc[...], end, allowStream: true)
             }
         }
-        if s.bigSize { throw Failure() }
+        if s.bigSize || s.sections > maxXrefSections || s.xrefEntries > maxXrefSize { throw Failure() }
         try checkObjStmGraph(doc)
     }
 
@@ -183,27 +186,39 @@ enum Structure {
         var parms = false
         var indirect = false
         var first: Int64 = 0, nCount: Int64 = 0
+        /// xref stream (/Type /XRef): the integers of /W and /Index (the last duplicate key wins); a non-integer element
+        /// marks it *Bad (the reader fails on its own — not judged here). `length` = a direct integer /Length, else -1.
+        var w: [Int64] = [], index: [Int64] = []
+        var wBad = false, indexBad = false, wSet = false, indexSet = false
+        var size: Int64 = 0
+        var sizeSet = false
+        var length: Int64 = -1
     }
 
     struct Scan {
         var budget: Int
         var inflateLeft: Int
-        let encrypted: Bool
         var bigSize = false
+        /// The current top-level object follows the `trailer` keyword (set by `check`).
+        var fromTrailer = false
+        /// xref sections (dictionaries after `trailer` + /Type /XRef dictionaries; the /Prev chain is ≤ this), the rows of
+        /// every xref stream (/Index counts, else /Size), and the object-stream member lookup work (`chargeObjStm`).
+        var sections: Int64 = 0, xrefEntries: Int64 = 0, objStmWork: Int64 = 0
 
-        init(budget: Int, inflateLeft: Int, encrypted: Bool) {
+        init(budget: Int, inflateLeft: Int) {
             self.budget = budget
             self.inflateLeft = inflateLeft
-            self.encrypted = encrypted
         }
 
         /// One reader object at `start` (a doubled `N G obj` included), depth-checked; with `allowStream` a top-level
-        /// /Type /ObjStm dictionary's stream is inflated and its objects checked.
+        /// /Type /ObjStm dictionary's stream is inflated and its objects checked, and an /XRef dictionary is bounded.
         mutating func object(_ b: ArraySlice<UInt8>, _ start: Int, allowStream: Bool) throws {
             var l = Lex(b, start)
             defer { budget -= l.pos - start }
             var stack: [Frame] = []
             var info = Info()
+            let trailer = fromTrailer && allowStream
+            fromTrailer = false
             while true {
                 if budget - (l.pos - start) < 0 { throw Failure() }
                 let tok = l.next()
@@ -212,7 +227,9 @@ enum Structure {
                     case .dictEnd:
                         stack.removeLast()
                         if stack.isEmpty {
-                            if allowStream, info.typ == "ObjStm" || info.indirect { try objStm(b, &l, info) }
+                            if trailer { sections += 1 }
+                            if allowStream, !trailer, info.typ == "XRef" { try xrefStm(info) }
+                            if allowStream, info.typ == "ObjStm" || info.typ == "XRef" || info.indirect { try objStm(b, &l, info) }
                             return
                         }
                         stack[stack.count - 1].expectKey = stack[stack.count - 1].dict
@@ -230,7 +247,19 @@ enum Structure {
                     return
                 case .arr, .dict:
                     if stack.count >= maxNesting { throw Failure() }
-                    if stack.count == 1, stack[0].dict, stack[0].key == "DecodeParms" { info.parms = true }
+                    if stack.count == 1, stack[0].dict {
+                        switch stack[0].key {
+                        case "DecodeParms": info.parms = true
+                        case "Filter": info.filter = ""; info.filters = 0  // the last duplicate wins; array names counted below
+                        case "W": info.w = []; info.wSet = true; info.wBad = tok != .arr
+                        case "Index": info.index = []; info.indexSet = true; info.indexBad = tok != .arr
+                        default: break
+                        }
+                    }
+                    if stack.count == 2, stack[0].dict {
+                        if stack[0].key == "W" { info.wBad = true }           // an array/dictionary inside — not an integer
+                        if stack[0].key == "Index" { info.indexBad = true }
+                    }
                     stack.append(Frame(dict: tok == .dict, expectKey: tok == .dict))
                     continue
                 case .arrEnd:
@@ -246,6 +275,13 @@ enum Structure {
                                 if stack.count == 1, stack[0].dict,
                                    ["Type", "Filter", "DecodeParms", "N", "First"].contains(stack[0].key) {
                                     info.indirect = true
+                                }
+                                // /Filter [6 0 R] — the reader resolves it and decodes (refs deeper in /DecodeParms are legal).
+                                if stack.count == 2, stack[0].dict, stack[0].key == "Filter" { info.indirect = true }
+                                // A reference as /W, /Index or one of their elements — the reader does not resolve it.
+                                if stack.count == 1 || stack.count == 2, stack[0].dict {
+                                    if stack[0].key == "W" { info.wSet = true; info.wBad = true }
+                                    if stack[0].key == "Index" { info.indexSet = true; info.indexBad = true }
                                 }
                                 done = true  // a reference = one value
                             } else if t3 == .word, l.val == "obj" {
@@ -270,52 +306,133 @@ enum Structure {
             if stack.count == 1, stack[0].dict {
                 switch stack[0].key {
                 case "Type": if tok == .name { info.typ = val }
-                case "Filter": if tok == .name { info.filter = val; info.filters = 1 }
+                case "Filter":
+                    // null (or any non-name) → the reader reads the data raw; the last duplicate key wins.
+                    if tok == .name { info.filter = val; info.filters = 1 } else { info.filter = ""; info.filters = 0 }
                 case "DecodeParms": if !(tok == .word && val == "null") { info.parms = true }
                 case "N": info.nCount = parseInt64(val)
-                case "Size": if tok == .word, let n = Int64(val), n > maxXrefSize { bigSize = true }
+                case "Size":
+                    let ok = tok == .word && isInt(val)
+                    if ok, parseInt64(val) > maxXrefSize { bigSize = true }
+                    info.size = parseInt64(val)
+                    info.sizeSet = ok
                 case "First": info.first = parseInt64(val)
+                case "Length":
+                    info.length = -1
+                    if tok == .word, let n = Int64(val), n >= 0 { info.length = n }
+                case "W": info.w = []; info.wSet = true; info.wBad = true
+                case "Index": info.index = []; info.indexSet = true; info.indexBad = true
                 default: break
                 }
             } else if stack.count == 2, stack[0].dict, stack[0].key == "Filter", !stack[1].dict, tok == .name {
                 info.filter = val
                 info.filters += 1
+            } else if stack.count == 2, stack[0].dict, !stack[1].dict, stack[0].key == "W" || stack[0].key == "Index" {
+                let ok = tok == .word && isInt(val)
+                if stack[0].key == "W" {
+                    info.w.append(parseInt64(val)); info.wBad = info.wBad || !ok
+                } else {
+                    info.index.append(parseInt64(val)); info.indexBad = info.indexBad || !ok
+                }
             }
         }
 
         /// The data after `stream` (FlateDecode ends on its own, whatever /Length says), objects at every header offset.
+        /// Encrypted documents are checked too (Go 2026-11-04): ciphertext does not inflate, and recognising /Encrypt from
+        /// raw bytes (a comment, a string) switched every object-stream check off.
         mutating func objStm(_ b: ArraySlice<UInt8>, _ l: inout Lex, _ info: Info) throws {
-            guard l.next() == .word, l.val == "stream", !encrypted else { return }
+            guard l.next() == .word, l.val == "stream" else { return }
             if info.indirect { throw Failure() }  // /Type /Filter /N /First by reference — never in a legitimate file
-            guard info.typ == "ObjStm" else { return }
+            guard info.typ == "ObjStm" || info.typ == "XRef" else { return }
             var p = l.pos
             if p < b.endIndex, b[p] == 0x0D { p += 1 }
             if p < b.endIndex, b[p] == 0x0A { p += 1 }
+            let rest = b[min(p, b.endIndex)...]
+            if info.typ == "XRef" { try xrefData(rest, info); return }
             if info.filters == 0 {
-                try objStmData(b[min(p, b.endIndex)...], info)  // unfiltered — the rest of the file
+                // unfiltered — the rest of the file (upper bound); the work counts a direct /Length when there is one
+                let pairs = try objStmData(rest, info)
+                var n = Int64(rest.count)
+                if info.length >= 0 { n = min(n, info.length) }
+                try chargeObjStm(pairs, n)
                 return
             }
-            guard info.filters == 1, info.filter == "FlateDecode" else { return }  // the reader does not decode it
+            if info.filters > 1 { throw Failure() }      // the reader chains [/FlateDecode /FlateDecode …] — not replayed
+            guard info.filter == "FlateDecode" else { return }  // the reader does not decode it
             if info.parms { throw Failure() }  // predictor object streams are not replayed — fail closed
-            let (data, over) = inflatePrefix(b[min(p, b.endIndex)...], limit: inflateLeft)
+            let (data, over) = inflatePrefix(rest, limit: inflateLeft)
             if over { throw Failure() }
             inflateLeft -= data.count
             budget -= data.count
-            try objStmData(data[...], info)
+            let pairs = try objStmData(data[...], info)
+            try chargeObjStm(pairs, Int64(data.count))
         }
 
-        mutating func objStmData(_ data: ArraySlice<UInt8>, _ info: Info) throws {
+        /// Go `chargeObjStm`: the member lookup work of one object stream (pairs × data length) against 2^30 — the reader
+        /// re-reads the header from the start for every member.
+        mutating func chargeObjStm(_ pairs: Int64, _ n: Int64) throws {
+            if pairs > 0, n > 0, pairs > (maxObjStmWork - objStmWork) / n { throw Failure() }
+            objStmWork += pairs * n
+        }
+
+        /// Go `xrefStm`: an xref stream dictionary — /W elements 0…8 with a row length > 0; every /Index pair start,
+        /// count ≥ 0 with start + count ≤ 2^21; the rows of all xref streams (/Index counts, else /Size) ≤ 2^21. A
+        /// non-integer / short /W or /Index is left to the reader.
+        mutating func xrefStm(_ info: Info) throws {
+            sections += 1
+            if info.wSet, !info.wBad, info.w.count >= 3 {
+                var row: Int64 = 0
+                for w in info.w {
+                    if w < 0 || w > 8 { throw Failure() }
+                    row += w
+                }
+                if row == 0 { throw Failure() }
+            }
+            if info.indexSet, !info.indexBad, info.index.count % 2 == 0 {
+                for i in stride(from: 0, to: info.index.count, by: 2) {
+                    let start = info.index[i], n = info.index[i + 1]
+                    if start < 0 || n < 0 || start > maxXrefSize || n > maxXrefSize - start { throw Failure() }
+                    xrefEntries += n
+                }
+            } else if !info.indexSet, info.sizeSet, info.size >= 0 {
+                xrefEntries += min(info.size, maxXrefSize + 1)
+            }
+            if xrefEntries > maxXrefSize { throw Failure() }
+        }
+
+        /// Go `xrefData`: 2+ filters → fail (the reader chains them); FlateDecode is inflated (zlib ends on its own) and
+        /// charged to the inflate budget shared with object streams.
+        mutating func xrefData(_ b: ArraySlice<UInt8>, _ info: Info) throws {
+            if info.filters == 0 { return }
+            if info.filters > 1 { throw Failure() }
+            guard info.filter == "FlateDecode" else { return }
+            let (data, over) = inflatePrefix(b, limit: inflateLeft)
+            if over { throw Failure() }
+            inflateLeft -= data.count
+        }
+
+        /// Objects at every header «number offset» pair. The offset is computed exactly like the reader (Go 2026-11-04):
+        /// a non-integer token = 0, a negative offset and /First and int64 wrap-around kept; a negative position fails
+        /// (it cannot be checked), past the data is skipped. Returns the pairs read (for `chargeObjStm`).
+        mutating func objStmData(_ data: ArraySlice<UInt8>, _ info: Info) throws -> Int64 {
             var l = Lex(data, data.startIndex)
-            var i: Int64 = 0
+            var i: Int64 = 0, pairs: Int64 = 0
+            var firstDone = false  // non-integer offsets may repeat — check `first` once
             while i < info.nCount {
                 i += 1
                 if l.next() == .eof { break }
-                guard l.next() == .word, let off = Int64(l.val) else { continue }
-                guard info.first >= 0, off >= 0, info.first <= Int64(data.count), off < Int64(data.count) - info.first else { continue }
+                pairs += 1
+                var off: Int64 = 0
+                if l.next() == .word, let v = Int64(l.val) { off = v }
+                let at = info.first &+ off
+                if at < 0 { throw Failure() }
+                if at >= Int64(data.count) || (at == info.first && firstDone) { continue }
+                firstDone = firstDone || at == info.first
                 if budget < 0 { throw Failure() }
-                try object(data, data.startIndex + Int(info.first + off), allowStream: false)
+                try object(data, data.startIndex + Int(at), allowStream: false)
             }
             if budget < 0 { throw Failure() }
+            return pairs
         }
     }
 
