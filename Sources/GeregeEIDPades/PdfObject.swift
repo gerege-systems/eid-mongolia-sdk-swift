@@ -125,6 +125,91 @@ struct PdfLexer {
         return w
     }
 
+    /// Go `buffer.readToken` as an object-stream header reads it (`id, _ := readToken().(int64)`): a keyword / number
+    /// is returned as its text; a delimiter token (`[` `]` `{` `}` `<<` `>>`), a string or a name is consumed and returned
+    /// as "" (not an integer → 0). nil = end of data, or a token Go's lexer panics on (a lone `)` or `>`, an unterminated
+    /// or malformed string, a malformed `#` escape in a name), so the header cannot be read past it.
+    mutating func headerToken() -> String? {
+        skipWhite()
+        guard pos < b.count else { return nil }
+        let next: UInt8? = pos + 1 < b.count ? b[pos + 1] : nil
+        switch b[pos] {
+        case 0x5B, 0x5D, 0x7B, 0x7D: pos += 1; return ""
+        case 0x3C where next == 0x3C, 0x3E where next == 0x3E: pos += 2; return ""
+        case 0x3C: pos += 1; return skipHexString() ? "" : nil
+        case 0x28: pos += 1; return skipLiteralString() ? "" : nil
+        case 0x2F: pos += 1; return skipName() ? "" : nil
+        case 0x29, 0x3E: return nil
+        default: return word()
+        }
+    }
+
+    /// Go `readHexString` after `<`: digit pairs (whitespace anywhere) up to `>`; a non-hex byte or the end of data fails.
+    private mutating func skipHexString() -> Bool {
+        while true {
+            guard let c = nextNonWhiteByte() else { return false }
+            if c == 0x3E { return true }
+            guard let c2 = nextNonWhiteByte(), Self.hexVal(c) != nil, Self.hexVal(c2) != nil else { return false }
+        }
+    }
+
+    /// The next byte that is not whitespace (comments are not skipped), consumed; nil at the end of data.
+    private mutating func nextNonWhiteByte() -> UInt8? {
+        while pos < b.count, Self.isWhite(b[pos]) { pos += 1 }
+        guard pos < b.count else { return nil }
+        let c = b[pos]
+        pos += 1
+        return c
+    }
+
+    /// Go `readLiteralString` after `(`: balanced parentheses; `\` escapes n r b t f ( ) \ EOL and octal ≤ 255 (any
+    /// other escape fails); the end of data fails.
+    private mutating func skipLiteralString() -> Bool {
+        var depth = 1
+        while pos < b.count {
+            let c = b[pos]
+            pos += 1
+            switch c {
+            case 0x28: depth += 1
+            case 0x29:
+                depth -= 1
+                if depth == 0 { return true }
+            case 0x5C:
+                guard pos < b.count else { return false }
+                let e = b[pos]
+                pos += 1
+                switch e {
+                case 0x6E, 0x72, 0x62, 0x74, 0x66, 0x28, 0x29, 0x5C, 0x0A: break
+                case 0x0D: if pos < b.count, b[pos] == 0x0A { pos += 1 }
+                case 0x30...0x37:
+                    var x = Int(e - 0x30)
+                    for _ in 0..<2 {
+                        guard pos < b.count, b[pos] >= 0x30, b[pos] <= 0x37 else { break }
+                        x = x * 8 + Int(b[pos] - 0x30)
+                        pos += 1
+                    }
+                    if x > 255 { return false }
+                default: return false
+                }
+            default: break
+            }
+        }
+        return false
+    }
+
+    /// Go `readName` after `/`: regular bytes up to a delimiter or whitespace; `#` must be followed by two hex digits.
+    private mutating func skipName() -> Bool {
+        while pos < b.count, Self.isRegular(b[pos]) {
+            if b[pos] == 0x23 {
+                guard pos + 2 < b.count, Self.hexVal(b[pos + 1]) != nil, Self.hexVal(b[pos + 2]) != nil else { return false }
+                pos += 3
+            } else {
+                pos += 1
+            }
+        }
+        return true
+    }
+
     mutating func expect(_ keyword: String) throws {
         guard word() == keyword else { throw PdfError("expected \(keyword) at \(pos)") }
     }

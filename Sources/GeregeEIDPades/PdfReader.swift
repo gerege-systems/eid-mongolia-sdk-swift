@@ -42,13 +42,16 @@ final class PdfReader {
         var offset: Int? = sx
         var first: (PdfDict, Bool)?
         var entries: [Int: XrefEntry] = [:]
+        // Go reader: an xref-stream row of type 0 (free) or type 1 with offset 0 occupies its id — older sections cannot
+        // fill it and the object reads as null. A classic table's free entry does not (Go fills it from older tables).
+        var hidden = Set<Int>()
         while let off = offset {
             guard !seen.contains(off), seen.count < 512, off >= 0, off < data.count else {
                 if seen.contains(off) { break }
                 throw PdfError("bad xref offset")
             }
             seen.insert(off)
-            let (dict, isStream, sectionEntries) = try Self.readSection(data, at: off)
+            let (dict, isStream, sectionEntries, sectionHidden) = try Self.readSection(data, at: off)
             if first == nil { first = (dict, isStream) }
             // Hybrid file: the table's /XRefStm entries come right after the table's own.
             var merged = sectionEntries
@@ -56,11 +59,12 @@ final class PdfReader {
             if !isStream, let stmOff = dict["XRefStm"].intValue, stmOff >= 0, stmOff < Int64(data.count),
                !seen.contains(Int(stmOff)) {
                 seen.insert(Int(stmOff))
-                if let (_, _, extra) = try? Self.readSection(data, at: Int(stmOff)) {
+                if let (_, _, extra, _) = try? Self.readSection(data, at: Int(stmOff)) {
                     for (k, v) in extra where merged[k] == nil { merged[k] = v }
                 }
             }
-            for (k, v) in merged where entries[k] == nil { entries[k] = v }
+            for (k, v) in merged where entries[k] == nil && !hidden.contains(k) { entries[k] = v }
+            hidden.formUnion(sectionHidden)
             offset = dict["Prev"].intValue.map(Int.init)
         }
         guard let (tr, isStream) = first else { throw PdfError("no xref") }
@@ -95,8 +99,9 @@ final class PdfReader {
         return nil
     }
 
-    /// One xref section (table + trailer, or xref stream) at `off`.
-    private static func readSection(_ b: [UInt8], at off: Int) throws -> (PdfDict, Bool, [Int: XrefEntry]) {
+    /// One xref section (table + trailer, or xref stream) at `off`: its trailer / stream dictionary, whether it is a
+    /// stream, its entries, and (streams) the ids its first row for that id marks free or at offset 0 (Go: hidden).
+    private static func readSection(_ b: [UInt8], at off: Int) throws -> (PdfDict, Bool, [Int: XrefEntry], Set<Int>) {
         var lx = PdfLexer(b, at: off)
         lx.skipWhite()
         if let (w, end) = lx.peekWord(at: lx.pos), w == "xref" {
@@ -121,7 +126,7 @@ final class PdfReader {
                 }
             }
             guard case .dict(let tr) = try lx.parseObject() else { throw PdfError("bad trailer") }
-            return (tr, false, out)
+            return (tr, false, out, [])
         }
         // xref stream object
         let reader = try PdfReader.bare(b)
@@ -135,6 +140,7 @@ final class PdfReader {
         let rowLen = w.reduce(0, +)
         guard rowLen > 0 else { throw PdfError("bad xref stream /W") }
         var out: [Int: XrefEntry] = [:]
+        var hidden = Set<Int>()  // first row free / offset 0 (Go: table entry set, reads as null)
         var p = 0
         func field(_ n: Int, def: Int) -> Int {
             guard n > 0 else { return def }
@@ -152,15 +158,16 @@ final class PdfReader {
                 let type = field(w[0], def: 1), f2 = field(w[1], def: 0), f3 = field(w[2], def: 0)
                 guard start < Int(Structure.maxXrefSize) - k else { continue }
                 let id = start + k
-                guard out[id] == nil else { continue }
+                guard out[id] == nil, !hidden.contains(id) else { continue }
                 switch type {
-                case 1: if f2 > 0 { out[id] = .offset(f2, gen: f3) }
+                case 0: hidden.insert(id)
+                case 1: if f2 > 0 { out[id] = .offset(f2, gen: f3) } else { hidden.insert(id) }
                 case 2: out[id] = .compressed(stream: f2, index: f3)
-                default: break
+                default: break  // Go leaves an unknown type empty: a later row or an older section may fill it
                 }
             }
         }
-        return (d, true, out)
+        return (d, true, out, hidden)
     }
 
     /// A reader with no xref (used to parse an xref stream object by offset).
@@ -266,10 +273,11 @@ final class PdfReader {
             let data = try decodedStream(s)
             var lx = PdfLexer(data)
             var offsets: [(Int, Int)] = []
-            // Go: `id, _ := readToken().(int64)` per pair — a non-integer (or out-of-range) token is 0 and the header scan
-            // stops at the end of the data; an unusable offset fails only the member that uses it (below), not the stream.
+            // Go: `id, _ := readToken().(int64)` per pair — a non-integer (or out-of-range) token is 0, also a delimiter,
+            // string or name token (`headerToken`), and the header scan stops at the end of the data or at a token Go's
+            // lexer rejects; an unusable offset fails only the member that uses it (below), not the stream.
             for _ in 0..<n {
-                guard let w1 = lx.word(), let w2 = lx.word() else { break }
+                guard let w1 = lx.headerToken(), let w2 = lx.headerToken() else { break }
                 offsets.append((Int(w1) ?? 0, Int(w2) ?? 0))
             }
             objStmCache[stm] = (Int(first), offsets, data)

@@ -36,6 +36,64 @@ enum Structure {
         }
         if s.bigSize || s.sections > maxXrefSections || s.xrefEntries > maxXrefSize { throw Failure() }
         try checkObjStmGraph(doc)
+        try checkObjStmIDs(doc)
+    }
+
+    /// Go `validate.checkObjStmIDs` (PRECHECKS #2b): Go's PDF library takes the FIRST object-stream header pair whose
+    /// uint32 id matches the object number, this reader the pair at the xref index — a header could make Go's prepare
+    /// sign another object than this SDK (and an index-based viewer) reads. For every object stream named by an xref
+    /// entry, checked in the order of its first member's object number, fail-closed when an integer header id is < 0,
+    /// ≥ 2^21 or not an Int64, appears twice, or an xref entry (object n, index i) has no header pair i or pair i's id ≠ n.
+    /// The header is read like the Go library (`PdfLexer.headerToken`, at most /N pairs — /N an integer, else 0); a
+    /// container that cannot be read (not a /Type /ObjStm stream, undecodable) is skipped. Kotlin identical.
+    static func checkObjStmIDs(_ doc: [UInt8]) throws {
+        guard let r = try? PdfReader(doc) else { return }
+        var members: [Int: [(id: Int, index: Int)]] = [:]
+        var order: [Int] = []
+        for (id, e) in r.xref.sorted(by: { $0.key < $1.key }) {
+            guard case .compressed(let stm, let idx) = e else { continue }
+            if members[stm] == nil { order.append(stm) }
+            members[stm, default: []].append((id, idx))
+        }
+        for stm in order {
+            guard case .offset(_, 0)? = r.xref[stm] else { continue }
+            guard let ids = try objStmHeaderIDs(r, stm) else { continue }
+            for m in members[stm] ?? [] where m.index < 0 || m.index >= ids.count || ids[m.index] != m.id {
+                throw Failure()
+            }
+        }
+    }
+
+    /// The ids of object stream `stm`'s header pairs as Go's library reads them (non-integer → 0); nil when unreadable.
+    static func objStmHeaderIDs(_ r: PdfReader, _ stm: Int) throws -> [Int]? {
+        guard let s = try? r.object(PdfRef(id: stm, gen: 0)), case .stream(let d, _) = s,
+              (try? r.resolve(d["Type"]))?.nameValue == "ObjStm",
+              let data = try? r.decodedStream(s), data.count <= maxObjStmBytes else { return nil }
+        var n: Int64 = 0
+        if case .int(let i)? = try? r.resolve(d["N"]) { n = i }
+        var lx = PdfLexer(data)
+        var ids: [Int] = []
+        var seen = Set<Int64>()
+        var i: Int64 = 0
+        while i < n {
+            i += 1
+            guard let tok = lx.headerToken() else { break }
+            var id = 0
+            if isIntegerToken(tok) {
+                guard let v = Int64(tok), v >= 0, v < maxXrefSize, seen.insert(v).inserted else { throw Failure() }
+                id = Int(v)
+            }
+            guard lx.headerToken() != nil else { break }
+            ids.append(id)
+        }
+        return ids
+    }
+
+    /// Go library `isInteger`: optional sign, one or more digits.
+    static func isIntegerToken(_ s: String) -> Bool {
+        var b = Substring(s)
+        if let f = b.first, f == "+" || f == "-" { b = b.dropFirst() }
+        return !b.isEmpty && b.allSatisfy { $0 >= "0" && $0 <= "9" }
     }
 
     /// `/Encrypt` followed by an indirect reference (`N G R`) or a direct dictionary (`<<`) — Go regexp

@@ -98,7 +98,8 @@ enum PadesSignature {
         } else {
             // Invisible (digitorus createVisualSignature): first page.
             var fld = "<<\n  /Type /Annot\n  /Subtype /Widget\n  /Rect [0 0 0 0]\n"
-            page = try firstPage(r, root["Pages"], depth: 0)
+            var budget = Appearance.PageTreeBudget()
+            page = try firstPage(r, root["Pages"], owner: r.trailer["Root"].refValue, depth: 0, budget: &budget)
             if let page { fld += "  /P \(page.ref.id) \(page.ref.gen) R\n" }
             fld += "  /F 132\n  /FT /Sig\n  /T (\(fieldName))\n  /V \(sigID) 0 R\n>>"
             inc.writeObject(fieldID, Array(fld.utf8))
@@ -195,14 +196,20 @@ enum PadesSignature {
 
     struct Page { let ref: PdfRef; let dict: PdfDict }
 
-    /// First /Page of the /Pages tree (depth-bounded, digitorus findFirstPage).
-    private static func firstPage(_ r: PdfReader, _ node: PdfObject, depth: Int) throws -> Page? {
-        guard depth <= 32, let ref = node.refValue, let d = try r.resolve(node).dict else { return nil }
-        switch try r.resolve(d["Type"]).nameValue {
+    /// First /Page of the /Pages tree (digitorus findFirstPage; depth ≤ 32, `Appearance.PageTreeBudget`,
+    /// `Appearance.checkKid`) + its reference (`owner` for a root /Pages direct in the Catalog — Go Value.ptr; Kotlin
+    /// `firstPage`). Internal for ParserHardeningTests.
+    static func firstPage(_ r: PdfReader, _ node: PdfObject, owner: PdfRef?, depth: Int,
+                          budget: inout Appearance.PageTreeBudget) throws -> Page? {
+        try budget.enter()
+        guard depth <= 32, let ref = node.refValue ?? owner, let d = try r.resolve(node).dict else { return nil }
+        let type = try r.resolve(d["Type"]).nameValue
+        try Appearance.checkKid(node, depth, type)
+        switch type {
         case "Page": return Page(ref: ref, dict: d)
         case "Pages":
             for kid in try r.resolve(d["Kids"]).array ?? [] {
-                if let p = try firstPage(r, kid, depth: depth + 1) { return p }
+                if let p = try firstPage(r, kid, owner: ref, depth: depth + 1, budget: &budget) { return p }
             }
         default: break
         }

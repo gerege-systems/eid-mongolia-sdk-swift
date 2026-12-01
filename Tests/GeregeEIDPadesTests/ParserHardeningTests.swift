@@ -136,14 +136,14 @@ final class ParserHardeningTests: XCTestCase {
         XCTAssertTrue(try negative.object(PdfRef(id: 2, gen: 0)).isNull, "negative xref offset not registered")
     }
 
-    /// An object stream (id 3, unfiltered) holding object 5, registered by an xref stream (W [1 2 1]).
-    static func objStmDoc(_ dict: String, _ data: String, w: String = "[1 2 1]") -> [UInt8] {
+    /// An object stream (id 3, unfiltered) holding object 5 at header pair `index`, registered by an xref stream (W [1 2 1]).
+    static func objStmDoc(_ dict: String, _ data: String, w: String = "[1 2 1]", index: UInt8 = 0) -> [UInt8] {
         var out = Array("%PDF-1.7\n".utf8)
         let o3 = out.count
         out += Array("3 0 obj\n<< /Type /ObjStm \(dict) >>\nstream\n\(data)\nendstream\nendobj\n".utf8)
         let x = out.count
         out += Array("6 0 obj\n<< /Type /XRef /W \(w) /Index [3 1 5 1] /Size 7 >>\nstream\n".utf8)
-        out += [1, UInt8(o3 >> 8), UInt8(o3 & 0xFF), 0, 2, 0, 3, 0]
+        out += [1, UInt8(o3 >> 8), UInt8(o3 & 0xFF), 0, 2, 0, 3, index]
         out += Array("\nendstream\nendobj\nstartxref\n\(x)\n%%EOF\n".utf8)
         return out
     }
@@ -162,6 +162,186 @@ final class ParserHardeningTests: XCTestCase {
         XCTAssertEqual(try member("/N 1 /First 4", "5 x [1]").array?.count, 1, "non-integer offset = 0 (Go)")
         XCTAssertEqual(try member("/N 3 /First 4", "5 0 [1]").array?.count, 1, "/N larger than the header")
         XCTAssertThrowsError(try PdfReader(Self.objStmDoc("/N 1 /First 4", "5 0 [1]", w: "[1 4294967298 1]")), "/W > 8")
+    }
+
+    /// Go `readToken` in the object-stream header: a delimiter, string or name token reads as 0 and the scan goes on (it
+    /// stopped the scan here); a token Go's lexer panics on ends the header there.
+    func testObjStmHeaderDelimiterTokens() throws {
+        func member(_ data: String, first: Int, index: UInt8) throws -> PdfObject {
+            try PdfReader(Self.objStmDoc("/N 2 /First \(first)", data, index: index)).object(PdfRef(id: 5, gen: 0))
+        }
+        XCTAssertEqual(try member("1 0 5 0 [1]", first: 8, index: 1).array?.count, 1, "control")
+        XCTAssertEqual(try member("[ ] 5 0 [1]", first: 8, index: 1).array?.count, 1, "[ ] = 0 0")
+        XCTAssertEqual(try member("<< >> 5 0 [1]", first: 10, index: 1).array?.count, 1, "<< >>")
+        XCTAssertEqual(try member("(a) /N 5 0 [1]", first: 11, index: 1).array?.count, 1, "string, name")
+        XCTAssertEqual(try member("<0A> { 5 0 [1]", first: 11, index: 1).array?.count, 1, "hex string, {")
+        XCTAssertEqual(try member("5 0 ) 0 [1]", first: 8, index: 0).array?.count, 1, "lone ) after the member")
+        XCTAssertThrowsError(try member(") 0 5 0 [1]", first: 8, index: 1), "lone ) before the member")
+        XCTAssertThrowsError(try member("(a 5 0 [1]", first: 7, index: 1), "unterminated string")
+        XCTAssertThrowsError(try member("<0G> 0 5 0 [1]", first: 11, index: 1), "malformed hex string")
+    }
+
+    // MARK: - /Pages tree walk (Go core.walkPages, APPEARANCE_SPEC §1)
+
+    /// Catalog (1) + the given objects from 2 on (2 = the /Pages root).
+    static func pageTree(_ objs: [String]) -> [UInt8] {
+        pdf([(1, "<< /Type /Catalog /Pages 2 0 R >>")] + objs.enumerated().map { ($0.offset + 2, $0.element) })
+    }
+
+    /// /Pages nodes 2…levels+1, node k listing node k+1 twice; the last lists `leaf` twice.
+    static func chain(_ levels: Int, _ leaf: String) -> [UInt8] {
+        pageTree((2...levels + 1).map { "<< /Type /Pages /Kids [\($0 + 1) 0 R \($0 + 1) 0 R] /Count 2 >>" } + [leaf])
+    }
+
+    func assertTreeBound(_ name: String, _ f: () throws -> Any?) {
+        XCTAssertThrowsError(try f(), name) { e in
+            XCTAssertTrue(e is PdfError && "\(e)".contains("/Pages tree"), "\(name): \(e)")
+        }
+    }
+
+    /// Runs `body` on another thread and fails after `seconds` — a walk regressing to unbounded fails here instead of
+    /// hanging until the CI job timeout.
+    func withinTimeLimit(_ name: String, _ seconds: TimeInterval = 300, _ body: @escaping () throws -> Void) {
+        let done = expectation(description: name)
+        let failure = ErrorBox()
+        DispatchQueue.global().async {
+            do { try body() } catch { failure.set(error) }
+            done.fulfill()
+        }
+        wait(for: [done], timeout: seconds)
+        if let error = failure.get() { XCTFail("\(name): \(error)") }
+    }
+
+    /// The background body's error, handed to the test thread under a lock (no unsynchronised shared variable).
+    final class ErrorBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var error: Error?
+        func set(_ e: Error) { lock.lock(); error = e; lock.unlock() }
+        func get() -> Error? { lock.lock(); defer { lock.unlock() }; return error }
+    }
+
+    /// A node listed as its own kid, a two-node cycle or a subtree listed many times expanded to 2^32+ nodes (the
+    /// walk never returned); every walker now stops after 1 + 33 × 65 537 nodes with a PDF error, having entered exactly
+    /// that many. Same cases as Go pagetree_test.go.
+    func testPageTreeWalkBounded() throws {
+        withinTimeLimit("bounded walks") {
+            let selfKid = Self.pageTree(["<< /Type /Pages /Kids [2 0 R 2 0 R] /Count 2 >>"])
+            let cycle = Self.pageTree(["<< /Type /Pages /Kids [3 0 R 3 0 R] /Count 2 >>", "<< /Type /Pages /Kids [2 0 R 2 0 R] /Count 2 >>"])
+            let wideDAG = Self.chain(40, "<< /Type /Pages /Kids [] /Count 0 >>")
+            for (name, doc) in [("self-kid", selfKid), ("cycle", cycle), ("wide-dag", wideDAG)] {
+                self.assertTreeBound(name) { try Appearance.pageCount(doc) }
+            }
+            self.assertTreeBound("defaultStampPage") { try Appearance.defaultStampPage(selfKid, verifyURI: "") }
+            self.assertTreeBound("suggest") {
+                try Appearance.suggest(selfKid, verifyURI: "", page: 1, x: 1000, y: 1000, w: 10000, h: 5000, exact: false)
+            }
+            let inc = try PdfIncremental(selfKid)
+            self.assertTreeBound("nthPage") { try Appearance.nthPage(inc.reader, inc.root["Pages"], 1) }
+            var budget = Appearance.PageTreeBudget()
+            self.assertTreeBound("firstPage") {
+                try PadesSignature.firstPage(inc.reader, inc.root["Pages"], owner: nil, depth: 0, budget: &budget)
+            }
+            XCTAssertEqual(budget.visits, Appearance.PageTreeBudget.maxNodes + 1, "nodes entered")
+        }
+    }
+
+    /// maxNodes exactly entered passes; one node more fails. 33 nodes × 65 536 empty kids: 1 + 33 + 33 × 65 536.
+    func testPageTreeNodeBoundary() throws {
+        XCTAssertEqual(Appearance.PageTreeBudget.maxNodes, 1 + 33 * 65_537)
+        withinTimeLimit("node boundary") {
+            let refs = { (id: Int, n: Int) in Array(repeating: "\(id) 0 R", count: n).joined(separator: " ") }
+            let mid = "<< /Type /Pages /Kids [\(refs(4, 1 << 16))] >>", empty = "<< /Type /Pages /Kids [] >>"
+            XCTAssertEqual(try Appearance.pageCount(Self.pageTree(["<< /Type /Pages /Kids [\(refs(3, 33))] >>", mid, empty])), 0,
+                           "exactly maxNodes")
+            self.assertTreeBound("maxNodes + 1") {
+                try Appearance.pageCount(Self.pageTree(["<< /Type /Pages /Kids [\(refs(3, 33)) 4 0 R] >>", mid, empty]))
+            }
+        }
+    }
+
+    /// The verify-page scan reads at most maxVerifyScanAnnots /Annots entries in one operation (Go maxVerifyScanAnnots).
+    /// Exactly met passes; one entry more is a PDF error.
+    func testVerifyScanBound() throws {
+        let uri = "https://ca.eidmongolia.mn/verify/8c9d0e1f-2a3b-4c4d-8e5f-6a7b8c9d0e1f"
+        func doc(_ firstAnnots: Int) -> [UInt8] {
+            // 2 Pages, 3 page 1, 4…16 pages 2…14, 17 = 10 000 entries, 18 = page 1's entries, 19 text, 20 link.
+            let refs = { (id: Int, n: Int) in Array(repeating: "\(id) 0 R", count: n).joined(separator: " ") }
+            var objs = ["<< /Type /Pages /Kids [" + (3...16).map { "\($0) 0 R" }.joined(separator: " ") + "] /Count 14 >>",
+                        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots 18 0 R >>"]
+            objs += (4...16).map { _ in "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots 17 0 R >>" }
+            objs += ["[\(refs(19, Appearance.maxVerifyAnnots - 1)) 20 0 R]", "[\(refs(19, firstAnnots - 1)) 20 0 R]",
+                     "<< /Type /Annot /Subtype /Text >>", "<< /Type /Annot /Subtype /Link /A << /S /URI /URI (\(uri)) >> >>"]
+            return Self.pageTree(objs)
+        }
+        let first = Appearance.maxVerifyScanAnnots - 13 * Appearance.maxVerifyAnnots
+        let d = try Appearance.defaultStampPage(doc(first), verifyURI: uri)
+        XCTAssertEqual(d.page, 14)
+        XCTAssertEqual(d.n, 14)
+        XCTAssertThrowsError(try Appearance.defaultStampPage(doc(first + 1), verifyURI: uri)) { e in
+            XCTAssertTrue(e is PdfError && "\(e)".contains("annotations"), "\(e)")
+        }
+    }
+
+    /// Like Go (and Kotlin), a direct (inline) /Page or /Pages kid reached by a walk is a PDF error (ISO 32000-1
+    /// §7.7.3.2); other direct kids are skipped.
+    func testPageTreeInlineKidsRejected() throws {
+        for (name, doc) in [
+            ("inline /Pages kid", Self.pageTree(["<< /Type /Pages /Kids [<< /Type /Pages /Kids [3 0 R] >>] /Count 1 >>",
+                                                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>"])),
+            ("inline /Page kid", Self.pageTree(["<< /Type /Pages /Kids [<< /Type /Page /MediaBox [0 0 612 792] >> 3 0 R] /Count 2 >>",
+                                                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>"])),
+        ] {
+            func inline(_ what: String, _ f: () throws -> Any?) {
+                XCTAssertThrowsError(try f(), "\(name) \(what)") { e in
+                    XCTAssertTrue(e is PdfError && "\(e)".contains("inline"), "\(name) \(what): \(e)")
+                }
+            }
+            inline("pageCount") { try Appearance.pageCount(doc) }
+            inline("defaultStampPage") { try Appearance.defaultStampPage(doc, verifyURI: "") }
+            inline("suggest") { try Appearance.suggest(doc, verifyURI: "", page: 1, x: 1000, y: 1000, w: 10000, h: 5000, exact: false) }
+            let inc = try PdfIncremental(doc)
+            inline("nthPage") { try Appearance.nthPage(inc.reader, inc.root["Pages"], 1) }
+            var budget = Appearance.PageTreeBudget()
+            inline("firstPage") {
+                try PadesSignature.firstPage(inc.reader, inc.root["Pages"], owner: inc.reader.trailer["Root"].refValue,
+                                             depth: 0, budget: &budget)
+            }
+        }
+        let other = Self.pageTree(["<< /Type /Pages /Kids [null 7 << /Foo 1 >> 3 0 R] /Count 1 >>",
+                                   "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>"])
+        XCTAssertEqual(try Appearance.pageCount(other), 1, "other direct kids are skipped")
+    }
+
+    /// A normal 2 000-page tree (20 × 100) is read whole, in order.
+    func testPageTreeBalanced() throws {
+        let mid = 20, per = 100
+        var objs = ["<< /Type /Pages /Kids [" + (0..<mid).map { "\(3 + $0) 0 R" }.joined(separator: " ") + "] /Count \(mid * per) >>"]
+        for i in 0..<mid {
+            let kids = (0..<per).map { "\(3 + mid + i * per + $0) 0 R" }.joined(separator: " ")
+            objs.append("<< /Type /Pages /Parent 2 0 R /Kids [\(kids)] /Count \(per) >>")
+        }
+        for i in 0..<mid * per {
+            objs.append("<< /Type /Page /Parent \(3 + i / per) 0 R /MediaBox [0 0 \(600 + i % 7) 792] >>")
+        }
+        let doc = Self.pageTree(objs)
+        XCTAssertEqual(try Appearance.pageCount(doc), mid * per)
+        let d = try Appearance.defaultStampPage(doc, verifyURI: "")
+        XCTAssertEqual(d.page, mid * per)
+        XCTAssertEqual(d.n, mid * per)
+        let s = try Appearance.suggest(doc, verifyURI: "", page: 0, x: 1000, y: 1000, w: 10000, h: 5000, exact: false)
+        XCTAssertEqual(s.page, mid * per)
+        XCTAssertEqual(s.sizes.count, mid * per)
+        for (i, size) in s.sizes.enumerated() {
+            XCTAssertEqual(size?.w, (600 + i % 7) * 100, "page \(i + 1)")
+            XCTAssertEqual(size?.h, 79200, "page \(i + 1)")
+        }
+        let inc = try PdfIncremental(doc)
+        for k in [1, 100, 101, 1234, mid * per] {
+            XCTAssertEqual(try Appearance.nthPage(inc.reader, inc.root["Pages"], k)?.ref.id, 2 + mid + k, "nthPage \(k)")
+        }
+        XCTAssertNil(try Appearance.nthPage(inc.reader, inc.root["Pages"], mid * per + 1))
+        var budget = Appearance.PageTreeBudget()
+        XCTAssertEqual(try PadesSignature.firstPage(inc.reader, inc.root["Pages"], owner: nil, depth: 0, budget: &budget)?.ref.id, 3 + mid)
     }
 
     /// PNG predictor parameters are bounded before multiplying (an overflow trapped) — FlateDecode of [2 1 2 3].
@@ -245,5 +425,96 @@ final class ParserHardeningTests: XCTestCase {
         XCTAssertTrue(structure(xrefStm("/W [1 1 0] /Index [0 3] /Size 3")), "control")
         let pairs = String(repeating: "1 0 ", count: 40_000)
         XCTAssertFalse(structure(objStm("/N 40000 /First \(pairs.utf8.count)", pairs + "[1]")), "lookup work > 2^30")
+    }
+
+    /// Go `validate.objStmIDsPDF`: obj 1 Catalog, obj 4 an unfiltered ObjStm (/N n, data = header + bodies, /First =
+    /// header length), obj 2 the xref stream (objects 0…5); `members` maps an object number (3 or 5) to its xref index.
+    static func objStmIDsPDF(_ n: Int, _ header: String, _ members: [Int: Int]) -> [UInt8] {
+        var b = Array("%PDF-1.5\n%\(String(repeating: "x", count: 300))\n".utf8)
+        let off1 = b.count
+        b += Array("1 0 obj\n<< /Type /Catalog >>\nendobj\n".utf8)
+        let off4 = b.count
+        let data = header + "<<>> <<>>"
+        b += Array("4 0 obj\n<< /Type /ObjStm /N \(n) /First \(header.utf8.count) /Length \(data.utf8.count) >>\nstream\n\(data)\nendstream\nendobj\n".utf8)
+        let off2 = b.count
+        func row(_ t: UInt8, _ f2: Int, _ f3: UInt8) -> [UInt8] { [t, UInt8(f2 >> 8), UInt8(f2 & 0xFF), f3] }
+        var rows = [row(0, 0, 0xFF), row(1, off1, 0), row(1, off2, 0), row(0, 0, 0), row(1, off4, 0), row(0, 0, 0)]
+        for (num, idx) in members { rows[num] = row(2, 4, UInt8(idx)) }
+        b += Array("2 0 obj\n<< /Type /XRef /Size 6 /W [1 2 1] /Index [0 6] /Root 1 0 R /Length 24 >>\nstream\n".utf8)
+        b += rows.flatMap { $0 }
+        b += Array("\nendstream\nendobj\nstartxref\n\(off2)\n%%EOF\n".utf8)
+        return b
+    }
+
+    /// Go `TestCheckStructureObjStmIDs`, same cases: a header that makes Go's first-id-match reader and this index reader
+    /// read different objects fails the structure check; consistent headers pass.
+    func testObjStmHeaderIDs() {
+        let both = [3: 0, 5: 1]
+        let cases: [(String, Int, String, [Int: Int], Bool)] = [
+            ("consistent", 2, "3 0 5 5 ", both, false),
+            ("non-integer id (reads as 0) not referenced", 2, "[ 0 5 5 ", [5: 1], false),
+            ("string, hex string and name tokens read as 0", 3, "(a) <0A> /N 0 5 5 ", [5: 2], false),
+            ("malformed hex string ends the header", 2, "<0G> 0 5 5 ", [5: 1], true),
+            ("/N 1: only the first pair is read", 1, "3 0 3 5 ", [3: 0], false),
+            ("duplicate id", 2, "3 0 3 5 ", [3: 1], true),
+            ("duplicate id after the member", 3, "3 0 5 5 3 0 ", both, true),
+            ("id disagrees with the xref index", 2, "5 0 3 5 ", both, true),
+            ("id 2^32 + 3", 2, "4294967299 0 5 5 ", both, true),
+            ("id ≥ 2^21", 2, "2097152 0 5 5 ", [5: 1], true),
+            ("negative id", 2, "-3 0 5 5 ", [5: 1], true),
+            ("id beyond Int64", 2, "99999999999999999999 0 5 5 ", [5: 1], true),
+            ("xref index beyond the header", 1, "3 0 5 5 ", both, true),
+            ("xref index beyond /N", 1, "3 0 ", [3: 0, 5: 1], true),
+            ("pair ended by a token the library rejects", 2, "3 0 5 ) ", both, true),
+        ]
+        for (name, n, header, members, bad) in cases {
+            let ok = (try? Structure.check(Self.objStmIDsPDF(n, header, members))) != nil
+            XCTAssertEqual(ok, !bad, name)
+        }
+    }
+
+    /// Two xref streams: the older (6) registers object 5 = (old); the newer (7, /Prev → 6) has one row for 5.
+    static func xrefStreamsDoc(_ newer: (UInt8, Int)) -> [UInt8] {
+        func row(_ t: UInt8, _ f2: Int, _ f3: UInt8) -> [UInt8] { [t, UInt8(f2 >> 8), UInt8(f2 & 0xFF), f3] }
+        var b = Array("%PDF-1.5\n".utf8)
+        let o1 = b.count
+        b += Array("1 0 obj\n<< /Type /Catalog >>\nendobj\n".utf8)
+        let o5 = b.count
+        b += Array("5 0 obj\n(old)\nendobj\n".utf8)
+        let oA = b.count
+        let rowsA = row(0, 0, 255) + row(1, o1, 0) + row(0, 0, 0) + row(0, 0, 0) + row(0, 0, 0) + row(1, o5, 0) + row(1, oA, 0)
+        b += Array("6 0 obj\n<< /Type /XRef /Size 7 /W [1 2 1] /Index [0 7] /Root 1 0 R /Length \(rowsA.count) >>\nstream\n".utf8)
+            + rowsA + Array("\nendstream\nendobj\n".utf8)
+        let oB = b.count
+        let rowsB = row(newer.0, newer.1, 0) + row(1, oB, 0)
+        b += Array("7 0 obj\n<< /Type /XRef /Size 8 /W [1 2 1] /Index [5 1 7 1] /Root 1 0 R /Prev \(oA) /Length \(rowsB.count) >>\nstream\n".utf8)
+            + rowsB + Array("\nendstream\nendobj\nstartxref\n\(oB)\n%%EOF\n".utf8)
+        return b
+    }
+
+    /// Go reader: a newer xref-stream row that marks an object free (type 0) or at offset 0 hides the older entry (the
+    /// object reads as null); an unknown row type leaves it to the older section. Kotlin identical.
+    func testNewerFreeXrefStreamEntryHidesOlder() throws {
+        func object5(_ newer: (UInt8, Int)) throws -> PdfObject { try PdfReader(Self.xrefStreamsDoc(newer)).object(PdfRef(id: 5, gen: 0)) }
+        XCTAssertTrue(try object5((0, 0)).isNull, "type 0 (free)")
+        XCTAssertTrue(try object5((1, 0)).isNull, "type 1 at offset 0")
+        guard case .string(let old) = try object5((3, 0)) else { return XCTFail("unknown type: the older entry stays") }
+        XCTAssertEqual(old, Array("old".utf8))
+    }
+
+    /// A classic table's free entry does not hide an older table's entry (Go fills it too). Kotlin identical.
+    func testClassicFreeEntryDoesNotHideOlder() throws {
+        var b = Array("%PDF-1.4\n".utf8)
+        let o1 = b.count
+        b += Array("1 0 obj\n<< /Type /Catalog >>\nendobj\n".utf8)
+        let o2 = b.count
+        b += Array("2 0 obj\n(old)\nendobj\n".utf8)
+        let xa = b.count
+        b += Array(("xref\n0 3\n0000000000 65535 f \n" + String(format: "%010d 00000 n \n%010d 00000 n \n", o1, o2)
+                    + "trailer\n<< /Size 3 /Root 1 0 R >>\n").utf8)
+        let xb = b.count
+        b += Array("xref\n2 1\n0000000000 00001 f \ntrailer\n<< /Size 3 /Root 1 0 R /Prev \(xa) >>\nstartxref\n\(xb)\n%%EOF\n".utf8)
+        guard case .string(let old) = try PdfReader(b).object(PdfRef(id: 2, gen: 0)) else { return XCTFail("free entry hid the older one") }
+        XCTAssertEqual(old, Array("old".utf8))
     }
 }

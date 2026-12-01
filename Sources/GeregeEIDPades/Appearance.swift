@@ -45,6 +45,22 @@ enum Appearance {
     static let maxSide = 1_440_000
     static let maxDepth = 32
 
+    /// Go `core.maxPageTreeNodes` / `walkPages` (APPEARANCE_SPEC §1): one /Pages tree walk enters at most
+    /// 1 + 33 × 65 537 = 2 162 722 nodes — the root and every /Kids element, whatever its type, also past the depth
+    /// limit; entering one more fails the walk (PDF_INVALID). Depth ≤ 32 alone let a node listed as its own kid, a cycle
+    /// or a subtree listed many times expand to 2^32+ nodes (the call never returned). A page is at depth ≤ 32, so a tree
+    /// whose nodes all lead to pages has ≤ 33 × 65 537 nodes up to the page limit, whatever the fan-out. Nodes are not
+    /// deduplicated (the same /Page listed twice is two pages); a walk that has reached its page limit or requested page
+    /// enters no further node. `visits` — nodes entered so far (tests).
+    struct PageTreeBudget {
+        static let maxNodes = 1 + 33 * 65_537
+        private(set) var visits = 0
+        mutating func enter() throws {
+            visits += 1
+            if visits > Self.maxNodes { throw PdfError("/Pages tree has more than \(Self.maxNodes) nodes") }
+        }
+    }
+
     static let labels: [String: String] = [
         "mn": "eID Mongolia-аар зурсан",
         "en": "Signed with eID Mongolia",
@@ -267,27 +283,43 @@ enum Appearance {
         return (box, rot)
     }
 
-    /// n-th (1-based) /Page of the /Pages tree in tree order (depth ≤ 32).
+    /// Go `walkPages`: a /Kids element (depth > 0) that is a direct (inline) dictionary of /Type /Page or /Pages →
+    /// PdfError (PDF_INVALID; ISO 32000-1 §7.7.3.2 — a direct page has no object number of its own, so the widget's page
+    /// revision would overwrite the object holding it). Other direct kids are skipped as before. Kotlin identical.
+    static func checkKid(_ node: PdfObject, _ depth: Int, _ type: String?) throws {
+        if depth > 0, node.refValue == nil, let type, type == "Page" || type == "Pages" {
+            throw PdfError("direct (inline) /\(type) kid in /Kids")
+        }
+    }
+
+    /// n-th (1-based) /Page of the /Pages tree in tree order (depth ≤ 32, `PageTreeBudget`, `checkKid`) + its reference
+    /// (the root /Pages, when direct in the Catalog, carries the trailer's /Root — Go Value.ptr; Kotlin owner).
     static func nthPage(_ r: PdfReader, _ root: PdfObject, _ n: Int) throws -> PadesSignature.Page? {
         guard n >= 1 else { return nil }
         var left = n
-        func walk(_ node: PdfObject, _ depth: Int) throws -> PadesSignature.Page? {
-            guard depth <= maxDepth, let d = try r.resolve(node).dict else { return nil }
-            switch try r.resolve(d["Type"]).nameValue {
+        var budget = PageTreeBudget()
+        func walk(_ node: PdfObject, _ owner: PdfRef?, _ depth: Int) throws -> PadesSignature.Page? {
+            try budget.enter()
+            guard depth <= maxDepth else { return nil }
+            let ref = node.refValue ?? owner
+            guard let d = try r.resolve(node).dict else { return nil }
+            let type = try r.resolve(d["Type"]).nameValue
+            try checkKid(node, depth, type)
+            switch type {
             case "Page":
                 left -= 1
-                guard left == 0, let ref = node.refValue else { return nil }
+                guard left == 0, let ref else { return nil }
                 return PadesSignature.Page(ref: ref, dict: d)
             case "Pages":
                 for kid in try r.resolve(d["Kids"]).array ?? [] {
-                    if let p = try walk(kid, depth + 1) { return p }
+                    if let p = try walk(kid, ref, depth + 1) { return p }
                     if left <= 0 { break }
                 }
             default: break
             }
             return nil
         }
-        return try walk(root, 0)
+        return try walk(root, r.trailer["Root"].refValue, 0)
     }
 
     /// Go `core.DefaultStampPage` (PLACEMENT_SPEC §1a): the page for `appearance.page` 0 — the last page (tree order) that
@@ -295,25 +327,38 @@ enum Appearance {
     static func defaultStampPage(_ doc: [UInt8], verifyURI: String) throws -> (page: Int, n: Int) {
         let inc = try PdfIncremental(doc)
         let pages = try pageList(inc.reader, inc.root["Pages"])
-        return (lastContentPage(inc.reader, pages, verifyURI: verifyURI), pages.count)
+        let last = try lastContentPage(inc.reader, pages, verifyURI: verifyURI)
+        return (last, pages.count)
     }
+
+    /// Go `core.maxVerifyScanAnnots`: the most /Annots entries one verify-page scan reads over all pages (PLACEMENT_SPEC
+    /// §1a); one more → PdfError (PDF_INVALID). Each page reads at most its first 10 000 (maxVerifyAnnots).
+    static let maxVerifyScanAnnots = 1 << 17
+    static let maxVerifyAnnots = 10_000
 
     /// The last page (1-based) of `pages` that is not an eID verify page of `verifyURI` ("" = none skipped); all verify
     /// pages → the page count.
-    static func lastContentPage(_ r: PdfReader, _ pages: [PdfDict], verifyURI: String) -> Int {
+    static func lastContentPage(_ r: PdfReader, _ pages: [PdfDict], verifyURI: String) throws -> Int {
         let n = pages.count
-        for i in stride(from: n - 1, through: 0, by: -1) where verifyURI.isEmpty || !isVerifyPage(r, pages[i], verifyURI: verifyURI) {
-            return i + 1
+        var scanned = 0
+        for i in stride(from: n - 1, through: 0, by: -1) {
+            if verifyURI.isEmpty { return i + 1 }
+            if try !isVerifyPage(r, pages[i], verifyURI: verifyURI, scanned: &scanned) { return i + 1 }
         }
         return n
     }
 
-    /// Go `pageList`: the /Page dictionaries in /Pages tree order (depth ≤ 32, at most 65 537).
+    /// Go `pageList`: the /Page dictionaries in /Pages tree order (depth ≤ 32, at most 65 537, `PageTreeBudget`).
     static func pageList(_ r: PdfReader, _ root: PdfObject) throws -> [PdfDict] {
         var pages: [PdfDict] = []
+        var budget = PageTreeBudget()
         func walk(_ node: PdfObject, _ depth: Int) throws {
-            guard depth <= maxDepth, pages.count <= 1 << 16, let d = try r.resolve(node).dict else { return }
-            switch try r.resolve(d["Type"]).nameValue {
+            guard pages.count <= 1 << 16 else { return }
+            try budget.enter()
+            guard depth <= maxDepth, let d = try r.resolve(node).dict else { return }
+            let type = try r.resolve(d["Type"]).nameValue
+            try checkKid(node, depth, type)
+            switch type {
             case "Page": pages.append(d)
             case "Pages":
                 for kid in try r.resolve(d["Kids"]).array ?? [] { try walk(kid, depth + 1) }
@@ -334,7 +379,7 @@ enum Appearance {
         let r = inc.reader
         let pages = try pageList(r, inc.root["Pages"])
         let n = pages.count
-        let page = page == 0 ? lastContentPage(r, pages, verifyURI: verifyURI) : page
+        let page = try page == 0 ? lastContentPage(r, pages, verifyURI: verifyURI) : page
         guard page >= 1, page <= n else { throw Failure("page \(page) > page count \(n)") }
         let sizes: [(w: Int, h: Int)?] = pages.map { d in
             guard let (box, rot) = try? geometry(r, d) else { return nil }
@@ -348,31 +393,45 @@ enum Appearance {
     /// Go `isVerifyPage`: /Annots (first 10 000) holds a /Link whose /A is `/S /URI` with /URI byte-equal to verifyURI.
     /// Go reads the whole list under one recover(): an unreadable annotation ends the scan with false for the page (a
     /// content page) — even when a later annotation is the verify link. Non-matching entries are skipped.
-    static func isVerifyPage(_ r: PdfReader, _ page: PdfDict, verifyURI: String) -> Bool {
+    /// `scanned` counts the entries read by the whole scan (`maxVerifyScanAnnots`, counted before each entry is read).
+    static func isVerifyPage(_ r: PdfReader, _ page: PdfDict, verifyURI: String, scanned: inout Int) throws -> Bool {
         guard let annots = (try? r.resolve(page["Annots"]))?.array else { return false }
         let want = Array(verifyURI.utf8)
-        do {
-            for e in annots.prefix(10_000) {
+        for e in annots.prefix(maxVerifyAnnots) {
+            scanned += 1
+            if scanned > maxVerifyScanAnnots { throw PdfError("verify page scan reads more than \(maxVerifyScanAnnots) annotations") }
+            do {
                 guard case .dict(let a) = try r.resolve(e), try r.resolve(a["Subtype"]).nameValue == "Link" else { continue }
                 if case .dict(let act) = try r.resolve(a["A"]), try r.resolve(act["S"]).nameValue == "URI",
                    case .string(let u) = try r.resolve(act["URI"]), u == want {
                     return true
                 }
+            } catch {
+                return false
             }
-        } catch {
-            return false
         }
         return false
     }
 
-    /// Number of /Page objects in the /Pages tree (counted, /Count is not trusted).
+    /// One page on its own (no scan-wide count).
+    static func isVerifyPage(_ r: PdfReader, _ page: PdfDict, verifyURI: String) -> Bool {
+        var scanned = 0
+        return (try? isVerifyPage(r, page, verifyURI: verifyURI, scanned: &scanned)) ?? false
+    }
+
+    /// Number of /Page objects in the /Pages tree (counted, /Count is not trusted; at most 65 537, `PageTreeBudget`).
     static func pageCount(_ doc: [UInt8]) throws -> Int {
         let inc = try PdfIncremental(doc)
         let r = inc.reader
         var n = 0
+        var budget = PageTreeBudget()
         func walk(_ node: PdfObject, _ depth: Int) throws {
-            guard depth <= maxDepth, n <= 1 << 16, let d = try r.resolve(node).dict else { return }
-            switch try r.resolve(d["Type"]).nameValue {
+            guard n <= 1 << 16 else { return }
+            try budget.enter()
+            guard depth <= maxDepth, let d = try r.resolve(node).dict else { return }
+            let type = try r.resolve(d["Type"]).nameValue
+            try checkKid(node, depth, type)
+            switch type {
             case "Page": n += 1
             case "Pages":
                 for kid in try r.resolve(d["Kids"]).array ?? [] { try walk(kid, depth + 1) }
