@@ -14,9 +14,9 @@ final class PdfIncremental {
 
     init(_ base: [UInt8]) throws {
         let r = try PdfReader(base)
-        if !r.trailer["Encrypt"].isNull { throw PdfError("encrypted PDF") }
+        if r.encrypted { throw PdfError("encrypted PDF") }
         guard case .dict = try r.resolve(r.trailer["Root"]) else { throw PdfError("Catalog missing") }
-        guard let size = r.trailer["Size"].intValue, size > 0, size <= 1 << 23 else { throw PdfError("bad /Size") }
+        guard case .int(let size) = r.trailer["Size"], size > 0, size <= 1 << 23 else { throw PdfError("bad /Size") }
         reader = r
         nextID = max(Int(size), r.maxObjectID + 1)
         out = base

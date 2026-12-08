@@ -53,8 +53,9 @@ final class ParserHardeningTests: XCTestCase {
             let obj = Array("1 0 obj\n<< /Type /XRef /W [1 1 0] /Index \(index) /Size 3 >>\nstream\n".utf8)
                 + [1, 9, 1, 9, 1, 9] + Array("\nendstream\nendobj\n".utf8)
             let doc = head + obj + Array("startxref\n\(head.count)\n%%EOF\n".utf8)
-            let r = try PdfReader(doc)
-            XCTAssertTrue(r.xref.keys.allSatisfy { $0 >= 0 && $0 < 1 << 21 }, index)
+            // An id at or above /Size 3 is refused (CA validator /Size rule); otherwise nothing wraps or registers.
+            guard let r = try? PdfReader(doc) else { continue }
+            XCTAssertTrue(r.xref.keys.allSatisfy { $0 >= 0 && $0 < 3 }, index)
         }
     }
 
@@ -92,8 +93,9 @@ final class ParserHardeningTests: XCTestCase {
         // The xref stream itself with /Length Int64.max.
         let head = Array("%PDF-1.7\n".utf8)
         let xs = head + Array("1 0 obj\n<< /Type /XRef /W [1 1 0] /Size 2 /Length 9223372036854775807 >>\nstream\n".utf8)
-            + [1, 9, 1, 9] + Array("\nendstream\nendobj\nstartxref\n\(head.count)\n%%EOF\n".utf8)
-        XCTAssertNotNil(try? PdfReader(xs))
+            + [0, 0, 1, 9] + Array("\nendstream\nendobj\nstartxref\n\(head.count)\n%%EOF\n".utf8)
+        // Opens or fails with a normal error (object 0 free, object 1 = the stream) — never a trap.
+        _ = try? PdfReader(xs)
     }
 
     /// Classic xref subsection: start ≥ 0 and start + count ≤ 2^21 (Android identical).
@@ -121,19 +123,19 @@ final class ParserHardeningTests: XCTestCase {
         XCTAssertNil(lx.word(), "a negative position is end of data")
         XCTAssertNil(PdfLexer(Array("abc".utf8), at: 99).peekWord(at: -5))
         XCTAssertNotNil(try? PdfReader(classic(trailer: "")), "control")
-        XCTAssertNotNil(try? PdfReader(classic(trailer: "/XRefStm -1")), "negative /XRefStm ignored")
-        XCTAssertNotNil(try? PdfReader(classic(trailer: "/XRefStm 999999")), "/XRefStm past the end ignored")
-        XCTAssertNotNil(try? PdfReader(classic(trailer: "/XRefStm 9223372036854775807")), "/XRefStm Int64.max ignored")
+        // docs/specs/hybrid-xref.md R1: the CA validator rejects these, so they are refused before signing.
+        XCTAssertNil(try? PdfReader(classic(trailer: "/XRefStm -1")), "negative /XRefStm")
+        XCTAssertNil(try? PdfReader(classic(trailer: "/XRefStm 999999")), "/XRefStm past the end")
+        XCTAssertNil(try? PdfReader(classic(trailer: "/XRefStm 9223372036854775807")), "/XRefStm Int64.max")
         for prev in ["-5", "999999", "4294967301", "9223372036854775807"] {
             XCTAssertNil(try? PdfReader(classic(trailer: "/Prev \(prev)")), "/Prev \(prev)")
         }
         for sx in ["-5", "999999", "9223372036854775807"] {
             XCTAssertNil(try? PdfReader(classic(trailer: "", startxref: sx)), "startxref \(sx)")
         }
-        let past = try PdfReader(classic(trailer: "", entry: "0000099999 00000 n "))
-        XCTAssertThrowsError(try past.object(PdfRef(id: 2, gen: 0)), "xref offset beyond EOF")
-        let negative = try PdfReader(classic(trailer: "", entry: "-000000010 00000 n "))
-        XCTAssertTrue(try negative.object(PdfRef(id: 2, gen: 0)).isNull, "negative xref offset not registered")
+        // The CA validator rejects a table row past the end of the file or not 10 digits (refused before signing).
+        XCTAssertNil(try? PdfReader(classic(trailer: "", entry: "0000099999 00000 n ")), "xref offset beyond EOF")
+        XCTAssertNil(try? PdfReader(classic(trailer: "", entry: "-000000010 00000 n ")), "negative xref offset")
     }
 
     /// An object stream (id 3, unfiltered) holding object 5 at header pair `index`, registered by an xref stream (W [1 2 1]).
@@ -142,7 +144,7 @@ final class ParserHardeningTests: XCTestCase {
         let o3 = out.count
         out += Array("3 0 obj\n<< /Type /ObjStm \(dict) >>\nstream\n\(data)\nendstream\nendobj\n".utf8)
         let x = out.count
-        out += Array("6 0 obj\n<< /Type /XRef /W \(w) /Index [3 1 5 1] /Size 7 >>\nstream\n".utf8)
+        out += Array("6 0 obj\n<< /Type /XRef /W \(w) /Index [3 1 5 1] /Size 7 /Length 8 >>\nstream\n".utf8)
         out += [1, UInt8(o3 >> 8), UInt8(o3 & 0xFF), 0, 2, 0, 3, index]
         out += Array("\nendstream\nendobj\nstartxref\n\(x)\n%%EOF\n".utf8)
         return out
@@ -493,17 +495,17 @@ final class ParserHardeningTests: XCTestCase {
     }
 
     /// Go reader: a newer xref-stream row that marks an object free (type 0) or at offset 0 hides the older entry (the
-    /// object reads as null); an unknown row type leaves it to the older section. Kotlin identical.
+    /// object reads as null). An unknown row type is refused (CA validator rejects it, docs/specs/hybrid-xref.md R1).
+    /// Kotlin identical.
     func testNewerFreeXrefStreamEntryHidesOlder() throws {
         func object5(_ newer: (UInt8, Int)) throws -> PdfObject { try PdfReader(Self.xrefStreamsDoc(newer)).object(PdfRef(id: 5, gen: 0)) }
         XCTAssertTrue(try object5((0, 0)).isNull, "type 0 (free)")
         XCTAssertTrue(try object5((1, 0)).isNull, "type 1 at offset 0")
-        guard case .string(let old) = try object5((3, 0)) else { return XCTFail("unknown type: the older entry stays") }
-        XCTAssertEqual(old, Array("old".utf8))
+        XCTAssertNil(try? PdfReader(Self.xrefStreamsDoc((3, 0))), "unknown type refused")
     }
 
-    /// A classic table's free entry does not hide an older table's entry (Go fills it too). Kotlin identical.
-    func testClassicFreeEntryDoesNotHideOlder() throws {
+    /// (Now: a newer classic table's free entry hides the older entry — the CA validator's `section()`.)
+    func testClassicFreeEntryHidesOlder() throws {
         var b = Array("%PDF-1.4\n".utf8)
         let o1 = b.count
         b += Array("1 0 obj\n<< /Type /Catalog >>\nendobj\n".utf8)
@@ -514,7 +516,40 @@ final class ParserHardeningTests: XCTestCase {
                     + "trailer\n<< /Size 3 /Root 1 0 R >>\n").utf8)
         let xb = b.count
         b += Array("xref\n2 1\n0000000000 00001 f \ntrailer\n<< /Size 3 /Root 1 0 R /Prev \(xa) >>\nstartxref\n\(xb)\n%%EOF\n".utf8)
-        guard case .string(let old) = try PdfReader(b).object(PdfRef(id: 2, gen: 0)) else { return XCTFail("free entry hid the older one") }
-        XCTAssertEqual(old, Array("old".utf8))
+        XCTAssertTrue(try PdfReader(b).object(PdfRef(id: 2, gen: 0)).isNull, "free entry hides the older one")
+    }
+
+    /// Shared hybrid-xref fixtures (`server/internal/validate/testdata/hybrid-xref/README.md`, Android identical): the
+    /// reader opens exactly what the CA validator accepts at the xref level, so nothing it rejects is signable.
+    func testHybridXrefFixtures() throws {
+        var dir = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { dir.deleteLastPathComponent() }
+        dir.appendPathComponent("server/internal/validate/testdata/hybrid-xref")
+        func load(_ name: String) throws -> [UInt8] { Array(try Data(contentsOf: dir.appendingPathComponent(name))) }
+        for name in ["01-hybrid-base.pdf", "02-hybrid-signed-mobile.pdf", "04-hybrid-same-entry.pdf", "07-hybrid-later-modifies.pdf"] {
+            let r = try PdfReader(try load(name))
+            if name != "07-hybrid-later-modifies.pdf" {
+                guard case .compressed(stream: 6, index: 0)? = r.xref[5] else { return XCTFail("\(name): 5 = \(String(describing: r.xref[5]))") }
+            }
+        }
+        for name in ["03-hybrid-conflict.pdf", "05-hybrid-xrefstm-out-of-range.pdf", "06-hybrid-xrefstm-not-xref.pdf",
+                     "08-hybrid-later-xrefstm-into-signed.pdf", "09-hybrid-stream-free-hides-older.pdf",
+                     "10-hybrid-stm-beyond-size.pdf", "11-hybrid-stm-prev.pdf", "12-hybrid-stm-root.pdf",
+                     "13-hybrid-xrefstm-alias.pdf", "14-hybrid-stm-container-beyond-size.pdf",
+                     "15-hybrid-stm-gen-overflow.pdf", "16-hybrid-stm-duplicate-row.pdf",
+                     "17-hybrid-table-duplicate-row.pdf", "18-plain-inuse-beyond-size.pdf",
+                     "19-hybrid-same-section-free.pdf", "20-hybrid-stm-size-above-trailer.pdf",
+                     "22-plain-startxref-outside-1024.pdf", "23-plain-junk-after-eof.pdf",
+                     "25-plain-obj0-in-use.pdf", "26-hybrid-stm-obj0-type1.pdf", "27-plain-subsection-1-free.pdf",
+                     "29-hybrid-stm-indirect-length.pdf", "30-plain-size-real.pdf",
+                     "31-hybrid-stm-predictor-colors2-bpc16.pdf"] {
+            XCTAssertNil(try? PdfReader(try load(name)), name)
+        }
+        // 28: ObjStm 6 has generation 1 — the file opens, object 5 inside it is not readable (containers are gen 0).
+        XCTAssertThrowsError(try PdfReader(try load("28-hybrid-objstm-gen1.pdf")).object(PdfRef(id: 5, gen: 0)), "28")
+        XCTAssertFalse(try PdfReader(try load("24-plain-valid.pdf")).encrypted, "24 control")
+        // 21: /Encrypt only in the older section — the reader opens it, the signer refuses (validator: any section).
+        XCTAssertTrue(try PdfReader(try load("21-plain-encrypt-older-section.pdf")).encrypted, "21 encrypted")
+        XCTAssertThrowsError(try PdfIncremental(try load("21-plain-encrypt-older-section.pdf")), "21 not signable")
     }
 }

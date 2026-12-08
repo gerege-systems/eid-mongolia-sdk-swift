@@ -60,7 +60,7 @@ enum Prechecks {
             if encryptedByScan(doc) { throw EidPadesError(code: .pdfEncrypted, message: "encrypted PDF") }  // #4
             throw EidPadesError(code: .pdfInvalid, message: "not a PDF or damaged: \(error)")              // #5
         }
-        if !r.trailer["Encrypt"].isNull { throw EidPadesError(code: .pdfEncrypted, message: "encrypted PDF") }
+        if r.encrypted { throw EidPadesError(code: .pdfEncrypted, message: "encrypted PDF") }  // any xref section
         guard let root = (try? r.resolve(r.trailer["Root"]))?.dict else {
             throw EidPadesError(code: .pdfInvalid, message: "Catalog missing")
         }

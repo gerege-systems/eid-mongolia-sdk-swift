@@ -4,7 +4,7 @@ import zlib
 /// Reads the cross-reference structure of a PDF (classic tables, xref streams, hybrid files, object streams)
 /// and resolves indirect objects. Equivalent to the subset of digitorus/pdf the CA's PAdES writer uses.
 final class PdfReader {
-    enum XrefEntry {
+    enum XrefEntry: Equatable {
         case offset(Int, gen: Int)
         case compressed(stream: Int, index: Int)
     }
@@ -18,6 +18,8 @@ final class PdfReader {
     let startXref: Int
     /// The latest xref section is a stream (the new revision writes the same kind).
     let xrefIsStream: Bool
+    /// Some xref section's trailer has /Encrypt (not only the latest — the CA validator rejects any; Android identical).
+    let encrypted: Bool
     private(set) var xref: [Int: XrefEntry] = [:]
     private var cache: [PdfRef: PdfObject] = [:]
     /// Objects being parsed right now — re-entry guard (`object`): `3 0 obj <</Length 3 0 R>>` recursed without end.
@@ -42,34 +44,85 @@ final class PdfReader {
         var offset: Int? = sx
         var first: (PdfDict, Bool)?
         var entries: [Int: XrefEntry] = [:]
-        // Go reader: an xref-stream row of type 0 (free) or type 1 with offset 0 occupies its id — older sections cannot
-        // fill it and the object reads as null. A classic table's free entry does not (Go fills it from older tables).
+        var encrypted = false
+        // A free row (table f / n at offset 0, stream type 0 / type 1 at offset 0) occupies its id — older sections
+        // cannot fill it and the object reads as null (the CA validator's `section()`; Android identical).
         var hidden = Set<Int>()
+        var stmFreeAbove = Set<Int>()  // ids a newer hybrid stream marked free (R4: an older in-use row is ambiguous)
+        // R1: a section and an /XRefStm stream never share a start (after whitespace) — the validator's `starts`.
+        var starts = Set<Int>()
+        func claim(_ at: Int) throws {
+            guard starts.insert(at).inserted else { throw PdfError("xref section reused") }
+        }
         while let off = offset {
-            guard !seen.contains(off), seen.count < 512, off >= 0, off < data.count else {
-                if seen.contains(off) { break }
+            // The CA validator: at most 128 sections, no loop, inside the file.
+            guard !seen.contains(off), seen.count < 128, off >= 0, off < data.count else {
                 throw PdfError("bad xref offset")
             }
             seen.insert(off)
+            try claim(Self.gapEnd(data, off))
             let (dict, isStream, sectionEntries, sectionHidden) = try Self.readSection(data, at: off)
             if first == nil { first = (dict, isStream) }
-            // Hybrid file: the table's /XRefStm entries come right after the table's own.
+            if !dict["Encrypt"].isNull { encrypted = true }
+            // Hybrid file (ISO 32000-1 §7.5.8.4, docs/specs/hybrid-xref.md — the CA validator's rules, Android identical):
+            // the stream fills ids the table does not list. Anything the validator rejects is refused here before
+            // signing: a bad /XRefStm or stream dictionary (R1), an id in use in both with different rows or listed free
+            // by the table and in use by the stream (R2), a stream free row hiding an older section's object (R4).
             var merged = sectionEntries
-            // /XRefStm is a file offset like /Prev: outside the file it is ignored (a negative one reached the lexer).
-            if !isStream, let stmOff = dict["XRefStm"].intValue, stmOff >= 0, stmOff < Int64(data.count),
-               !seen.contains(Int(stmOff)) {
+            var stmFree = Set<Int>()
+            if !isStream, !dict["XRefStm"].isNull {
+                guard case .int(let stmOff) = dict["XRefStm"], stmOff > 0, stmOff < Int64(data.count),
+                      !seen.contains(Int(stmOff)) else { throw PdfError("bad /XRefStm") }
                 seen.insert(Int(stmOff))
-                if let (_, _, extra, _) = try? Self.readSection(data, at: Int(stmOff)) {
-                    for (k, v) in extra where merged[k] == nil { merged[k] = v }
+                try claim(Self.gapEnd(data, Int(stmOff)))
+                let (sd, stm, extra, extraFree) = try Self.readSection(data, at: Int(stmOff))
+                guard stm else { throw PdfError("/XRefStm is not an xref stream") }
+                // R1: xref-stream keys; /Prev /Root /Info /ID only equal to the table trailer's (Word copies them),
+                // /Size at most the trailer's.
+                let allowed: Set<String> = ["Type", "Size", "W", "Index", "Length", "Filter", "DecodeParms", "Prev", "Root", "Info", "ID"]
+                guard sd.entries.keys.allSatisfy(allowed.contains),
+                      ["Prev", "Root", "Info", "ID"].allSatisfy({ sd[$0].isNull || Self.same(sd[$0], dict[$0]) }),
+                      case .int(let ss) = sd["Size"], case .int(let ts) = dict["Size"], ss <= ts else {
+                    throw PdfError("/XRefStm stream dictionary")
                 }
+                for (k, v) in extra {
+                    if let t = merged[k] {
+                        if t != v { throw PdfError("/XRefStm conflicts with the xref table") }
+                    } else if sectionHidden.contains(k) {
+                        throw PdfError("/XRefStm in use where the same table lists it free")
+                    } else {
+                        merged[k] = v
+                    }
+                }
+                stmFree = extraFree.filter { merged[$0] == nil && !sectionHidden.contains($0) }
+            }
+            if merged.keys.contains(where: stmFreeAbove.contains) {
+                throw PdfError("/XRefStm free row hides an older object")
             }
             for (k, v) in merged where entries[k] == nil && !hidden.contains(k) { entries[k] = v }
             hidden.formUnion(sectionHidden)
-            offset = dict["Prev"].intValue.map(Int.init)
+            for k in stmFree where entries[k] == nil && !hidden.contains(k) { stmFreeAbove.insert(k) }
+            hidden.formUnion(stmFree)
+            if dict["Prev"].isNull {
+                offset = nil
+            } else {
+                guard case .int(let prev) = dict["Prev"], prev >= 0, prev < Int64(data.count) else { throw PdfError("bad /Prev") }
+                offset = Int(prev)
+            }
         }
         guard let (tr, isStream) = first else { throw PdfError("no xref") }
+        // The CA validator's /Size rule for every file (docs/specs/hybrid-xref.md R1): the newest trailer has a direct
+        // integer /Size, every in-use id is 1…/Size-1 and every object-stream container is below /Size — otherwise refuse
+        // to sign (nextID would grow past /Size and the validator rejects the file).
+        guard case .int(let size) = tr["Size"] else { throw PdfError("trailer /Size") }  // an integer, not a real
+        for (id, e) in entries {
+            var bad = id == 0 || Int64(id) >= size
+            if case .compressed(let stm, _) = e, Int64(stm) >= size { bad = true }
+            if bad { throw PdfError("xref entry beyond /Size") }
+        }
         trailer = tr
         xrefIsStream = isStream
+        self.encrypted = encrypted
         xref = entries
     }
 
@@ -85,94 +138,205 @@ final class PdfReader {
         return s
     }
 
+    /// The CA validator's `openView` tail (docs/specs/hybrid-xref.md R7, Android identical): the LAST `startxref` that
+    /// starts in the final 1024 bytes (ISO 32000-1 Annex H: %%EOF within the last 1024 bytes), then gap, 1…18 digits
+    /// (≤ file length), gap, `%%EOF`, and only TAB LF FF CR SP to the end.
     static func findStartXref(_ b: [UInt8]) -> Int? {
         let key = Array("startxref".utf8)
-        let from = max(0, b.count - 2048)
+        let from = max(0, b.count - 1024)
         var i = b.count - key.count
-        while i >= from {
-            if b[i] == key[0], Array(b[i..<(i + key.count)]) == key {
-                var lx = PdfLexer(b, at: i + key.count)
-                return lx.word().flatMap(Int.init)
-            }
-            i -= 1
+        while i >= from, Array(b[i..<(i + key.count)]) != key { i -= 1 }
+        guard i >= from, keyword(b, i, "startxref"), let (n, p1) = uint(b, gapEnd(b, i + key.count)), n <= b.count else {
+            return nil
         }
-        return nil
+        let p = gapEnd(b, p1)
+        guard p + 5 <= b.count, Array(b[p..<(p + 5)]) == Array("%%EOF".utf8), gapEnd(b, p + 5) == b.count else { return nil }
+        return n
     }
 
     /// One xref section (table + trailer, or xref stream) at `off`: its trailer / stream dictionary, whether it is a
-    /// stream, its entries, and (streams) the ids its first row for that id marks free or at offset 0 (Go: hidden).
+    /// stream, its in-use entries, and the ids it lists free (table `f` / `n` at offset 0, stream type 0 / type 1 at
+    /// offset 0) — a free row occupies its id like the CA validator's `section()` (older sections cannot fill it).
+    /// Byte-for-byte the validator's checks (docs/specs/hybrid-xref.md R1, Android identical): only TAB LF FF CR SP before
+    /// the section (no comment, no NUL); 20-byte table rows, offset ≤ file length, gen ≤ 65535; an id listed twice;
+    /// xref stream /W 3 integers 0…7, /Index integer pairs, row counts within the data, no trailing data, row types 0/1/2.
     private static func readSection(_ b: [UInt8], at off: Int) throws -> (PdfDict, Bool, [Int: XrefEntry], Set<Int>) {
-        var lx = PdfLexer(b, at: off)
-        lx.skipWhite()
-        if let (w, end) = lx.peekWord(at: lx.pos), w == "xref" {
-            lx.pos = end
-            var out: [Int: XrefEntry] = [:]
+        let start = gapEnd(b, off)
+        guard start < b.count, b[start] == 0x78 || (b[start] >= 0x30 && b[start] <= 0x39) else {
+            throw PdfError("bad xref section start")
+        }
+        var out: [Int: XrefEntry] = [:]
+        var free = Set<Int>()
+        func set(_ id: Int, _ e: XrefEntry?) throws {
+            guard id < maxObjectNumber else { throw PdfError("xref id beyond 2^23") }
+            guard out[id] == nil, !free.contains(id) else { throw PdfError("duplicate xref row") }
+            if let e { out[id] = e } else { free.insert(id) }
+        }
+        if keyword(b, start, "xref") {
+            var p = start + 4
             while true {
-                lx.skipWhite()
-                guard let (w2, _) = lx.peekWord(at: lx.pos) else { throw PdfError("bad xref table") }
-                if w2 == "trailer" { _ = lx.word(); break }
-                // Every id below 2^21 (PRECHECKS #2b /Size cap; Android identical): Go's reader panics on a negative start
-                // and grows its table to any start — fail closed instead.
-                guard let start = Int(lx.word() ?? ""), let count = Int(lx.word() ?? ""), start >= 0, count >= 0,
-                      start <= Int(Structure.maxXrefSize), count <= Int(Structure.maxXrefSize) - start else {
+                while p < b.count, PdfLexer.isWhite(b[p]) { p += 1 }
+                if keyword(b, p, "trailer") { p += 7; break }
+                guard let (first, p1) = uint(b, p) else { throw PdfError("bad xref subsection") }
+                p = p1
+                while p < b.count, PdfLexer.isWhite(b[p]) { p += 1 }
+                // The validator's bounds, plus PRECHECKS #2b (every id below 2^21; Android identical).
+                guard let (count, p2) = uint(b, p), first < maxObjectNumber, count <= maxObjectNumber,
+                      first <= Int(Structure.maxXrefSize), count <= Int(Structure.maxXrefSize) - first else {
                     throw PdfError("bad xref subsection")
                 }
+                p = gapEnd(b, p2)
                 for k in 0..<count {
-                    guard let o = Int(lx.word() ?? ""), let g = Int(lx.word() ?? ""), let t = lx.word() else {
-                        throw PdfError("bad xref entry")
+                    guard p + 20 <= b.count else { throw PdfError("bad xref entry") }
+                    let row = Array(b[p..<(p + 20)])
+                    let eol = (row[18], row[19])
+                    guard let o = digits(row, 0, 10), let g = digits(row, 11, 5), row[10] == 0x20, row[16] == 0x20,
+                          eol == (0x20, 0x0A) || eol == (0x20, 0x0D) || eol == (0x0D, 0x0A), o <= b.count, g <= 65535,
+                          row[17] == 0x6E || row[17] == 0x66 else { throw PdfError("bad xref entry") }
+                    // Object 0 (R8): only a free row; a "1 N" subsection must not start with a free row (pdf.js renumbers).
+                    guard !(first + k == 0 && row[17] != 0x66), !(first == 1 && k == 0 && row[17] == 0x66) else {
+                        throw PdfError("xref object 0")
                     }
-                    let id = start + k
-                    if t == "n", out[id] == nil, o > 0 { out[id] = .offset(o, gen: g) }
+                    try set(first + k, row[17] == 0x6E && o > 0 ? .offset(o, gen: g) : nil)
+                    p += 20
                 }
             }
+            var lx = PdfLexer(b, at: p)
             guard case .dict(let tr) = try lx.parseObject() else { throw PdfError("bad trailer") }
-            return (tr, false, out, [])
+            return (tr, false, out, free)
         }
         // xref stream object
         let reader = try PdfReader.bare(b)
-        let obj = try reader.parseIndirect(at: off, expect: nil)
-        guard case .stream(let d, _) = obj, d["Type"].nameValue == "XRef" else { throw PdfError("xref stream expected") }
-        let raw = try reader.decodedStream(obj)
-        guard let w = d["W"].array?.compactMap(\.intValue).map(Int.init), w.count == 3, w.allSatisfy({ $0 >= 0 && $0 <= 8 }),
-              let size = d["Size"].intValue else { throw PdfError("bad xref stream") }
-        var index = d["Index"].array?.compactMap(\.intValue).map(Int.init) ?? [0, Int(size)]
-        if index.count % 2 != 0 { index.removeLast() }
+        let obj = try reader.parseIndirect(at: start, expect: nil)
+        guard case .stream(let d, let range) = obj, d["Type"].nameValue == "XRef" else { throw PdfError("xref stream expected") }
+        try strictXrefStream(b, at: start, d, range)
+        let raw = try reader.decodedStream(obj, strict: true)
+        func exact(_ x: PdfObject) -> Int? { if case .int(let v) = x, v >= 0, v <= Int64(Int32.max) { return Int(v) }; return nil }
+        guard let wa = d["W"].array, wa.count == 3 else { throw PdfError("bad xref stream /W") }
+        let w = try wa.map { x -> Int in
+            guard let n = exact(x), n <= 7 else { throw PdfError("bad xref stream /W") }
+            return n
+        }
+        guard case .int(let size) = d["Size"], size >= 0 else { throw PdfError("bad xref stream /Size") }
+        var index: [PdfObject] = [.int(0), .int(size)]
+        if !d["Index"].isNull {
+            guard let ix = d["Index"].array, ix.count % 2 == 0 else { throw PdfError("bad xref stream /Index") }
+            index = ix
+        }
         let rowLen = w.reduce(0, +)
         guard rowLen > 0 else { throw PdfError("bad xref stream /W") }
-        var out: [Int: XrefEntry] = [:]
-        var hidden = Set<Int>()  // first row free / offset 0 (Go: table entry set, reads as null)
         var p = 0
-        func field(_ n: Int, def: Int) -> Int {
-            guard n > 0 else { return def }
+        func field(_ n: Int) -> Int {
             var v = 0
             for _ in 0..<n { v = v << 8 | Int(raw[p]); p += 1 }
             return v
         }
         for pair in stride(from: 0, to: index.count, by: 2) {
-            let start = index[pair], count = index[pair + 1]
-            // PRECHECKS #2b caps /Size at 2^21: a valid id is below it. A negative or hostile /Index (e.g. [0 67108864]
-            // over a small zlib bomb) must neither trap (`0..<count`, `start + k`) nor allocate one entry per row.
-            guard start >= 0, count >= 0 else { continue }
-            for k in 0..<count {
-                guard p + rowLen <= raw.count else { break }
-                let type = field(w[0], def: 1), f2 = field(w[1], def: 0), f3 = field(w[2], def: 0)
-                guard start < Int(Structure.maxXrefSize) - k else { continue }
-                let id = start + k
-                guard out[id] == nil, !hidden.contains(id) else { continue }
+            guard case .int(let first) = index[pair], case .int(let count) = index[pair + 1], first >= 0,
+                  first < Int64(maxObjectNumber), count >= 0, count <= Int64((raw.count - p) / rowLen),
+                  first <= Structure.maxXrefSize, count <= Structure.maxXrefSize - first else {
+                throw PdfError("bad xref stream /Index")
+            }
+            for k in 0..<Int(count) {
+                let type = w[0] > 0 ? field(w[0]) : 1
+                let f2 = field(w[1]), f3 = field(w[2])
+                let id = Int(first) + k
+                guard id != 0 || type == 0 else { throw PdfError("xref object 0") }  // R8
                 switch type {
-                case 0: hidden.insert(id)
-                case 1: if f2 > 0 { out[id] = .offset(f2, gen: f3) } else { hidden.insert(id) }
-                case 2: out[id] = .compressed(stream: f2, index: f3)
-                default: break  // Go leaves an unknown type empty: a later row or an older section may fill it
+                case 0: try set(id, nil)
+                // Bounds: gen ≤ 65535, ObjStm number and index < 2^23 — no reader may truncate them into another object.
+                case 1:
+                    guard f3 <= 65535 else { throw PdfError("xref stream generation") }
+                    try set(id, f2 > 0 ? .offset(f2, gen: f3) : nil)
+                case 2:
+                    guard f2 < maxObjectNumber, f3 < maxObjectNumber else { throw PdfError("xref stream object stream entry") }
+                    try set(id, .compressed(stream: f2, index: f3))
+                default: throw PdfError("xref stream row type")
                 }
             }
         }
-        return (d, true, out, hidden)
+        guard p == raw.count else { throw PdfError("xref stream trailing data") }
+        return (d, true, out, free)
+    }
+
+    /// The validator's `pdfEqual` for trailer values copied into an /XRefStm dictionary (integers, references, strings,
+    /// names, arrays of those; anything else is unequal).
+    static func same(_ a: PdfObject, _ b: PdfObject) -> Bool {
+        switch (a, b) {
+        case (.int(let x), .int(let y)): return x == y
+        case (.ref(let x), .ref(let y)): return x == y
+        case (.string(let x), .string(let y)): return x == y
+        case (.name(let x), .name(let y)): return x == y
+        case (.array(let x), .array(let y)): return x.count == y.count && zip(x, y).allSatisfy { same($0, $1) }
+        default: return false
+        }
+    }
+
+    /// The validator's `indirect(nil)` framing for an xref stream (R8, Android identical): `N G obj` (N < 2^23, G ≤ 65535,
+    /// white space without comments), a direct integer /Length that is the exact data length, `stream` + (CR)LF,
+    /// `endstream`, `endobj` — no indirect /Length, no scan-to-endstream fallback.
+    static func strictXrefStream(_ b: [UInt8], at start: Int, _ d: PdfDict, _ range: Range<Int>) throws {
+        func white(_ p: Int) -> Int {
+            var p = p
+            while p < b.count, PdfLexer.isWhite(b[p]) { p += 1 }
+            return p
+        }
+        guard let (n, p1) = uint(b, start), n < maxObjectNumber, let (g, p2) = uint(b, white(p1)), g <= 65535,
+              keyword(b, white(p2), "obj"), case .int(let len) = d["Length"], len >= 0, range.count == Int(len) else {
+            throw PdfError("xref stream framing")
+        }
+        let lb = range.lowerBound
+        guard lb >= 1, b[lb - 1] == 0x0A else { throw PdfError("xref stream framing") }
+        var kwEnd = lb - 1
+        if kwEnd >= 1, b[kwEnd - 1] == 0x0D { kwEnd -= 1 }
+        let es = white(range.upperBound)
+        guard kwEnd >= 6, Array(b[(kwEnd - 6)..<kwEnd]) == Array("stream".utf8), keyword(b, es, "endstream") else {
+            throw PdfError("xref stream framing")
+        }
+        var lx = PdfLexer(b, at: es + 9)
+        lx.skipWhite()
+        guard keyword(b, lx.pos, "endobj") else { throw PdfError("xref stream framing") }
+    }
+
+    /// The CA validator's object-number bound (`maxObjectNumber`).
+    static let maxObjectNumber = 1 << 23
+
+    /// Position after TAB LF FF CR SP at `off` (the validator's `skipGap`: no NUL, no comment).
+    static func gapEnd(_ b: [UInt8], _ off: Int) -> Int {
+        var p = max(0, min(off, b.count))
+        while p < b.count, b[p] == 9 || b[p] == 10 || b[p] == 12 || b[p] == 13 || b[p] == 32 { p += 1 }
+        return p
+    }
+
+    /// `k` at `at`, followed by white space, a delimiter or the end (the validator's `keyword`).
+    static func keyword(_ b: [UInt8], _ at: Int, _ k: String) -> Bool {
+        let kb = Array(k.utf8)
+        guard at >= 0, at + kb.count <= b.count, Array(b[at..<(at + kb.count)]) == kb else { return false }
+        let e = at + kb.count
+        return e == b.count || PdfLexer.isWhite(b[e]) || PdfLexer.isDelim(b[e])
+    }
+
+    /// 1…18 decimal digits at `at` (the validator's `uint`).
+    static func uint(_ b: [UInt8], _ at: Int) -> (Int, Int)? {
+        var p = at, v = 0
+        while p < b.count, b[p] >= 0x30, b[p] <= 0x39, p - at < 19 { v = v * 10 + Int(b[p] - 0x30); p += 1 }
+        guard p > at, p - at <= 18, !(p < b.count && b[p] >= 0x30 && b[p] <= 0x39) else { return nil }
+        return (v, p)
+    }
+
+    /// Exactly `n` decimal digits at `at` of `row`.
+    static func digits(_ row: [UInt8], _ at: Int, _ n: Int) -> Int? {
+        var v = 0
+        for c in row[at..<(at + n)] {
+            guard c >= 0x30, c <= 0x39 else { return nil }
+            v = v * 10 + Int(c - 0x30)
+        }
+        return v
     }
 
     /// A reader with no xref (used to parse an xref stream object by offset).
     private init(bare b: [UInt8]) {
-        bytes = b; version = ""; trailer = PdfDict(); startXref = 0; xrefIsStream = false
+        bytes = b; version = ""; trailer = PdfDict(); startXref = 0; xrefIsStream = false; encrypted = false
     }
     private static func bare(_ b: [UInt8]) throws -> PdfReader { PdfReader(bare: b) }
 
@@ -270,7 +434,7 @@ final class PdfReader {
                   let n = d["N"].intValue, let first = d["First"].intValue, n >= 0, n < 1 << 20 else {
                 throw PdfError("bad object stream \(stm)")
             }
-            let data = try decodedStream(s)
+            let data = try decodedStream(s, strict: true)
             var lx = PdfLexer(data)
             var offsets: [(Int, Int)] = []
             // Go: `id, _ := readToken().(int64)` per pair — a non-integer (or out-of-range) token is 0, also a delimiter,
@@ -297,8 +461,13 @@ final class PdfReader {
     // MARK: - Stream data
 
     /// Decoded data of a stream (FlateDecode with PNG predictors, or unfiltered).
-    func decodedStream(_ s: PdfObject) throws -> [UInt8] {
+    /// `strict` (xref streams and object streams): exactly the CA validator's `pdfBudget.decode` (docs/specs/hybrid-xref.md
+    /// R9, Android identical) — /Filter direct: none, /FlateDecode or a one-element array of it; /DecodeParms direct: none,
+    /// a dict or a one-element array of one; /Predictor 1 or 10…15 (integers), then /Columns 1…65536, /Colors 1,
+    /// /BitsPerComponent 8, whole PNG rows only.
+    func decodedStream(_ s: PdfObject, strict: Bool = false) throws -> [UInt8] {
         guard case .stream(let d, let range) = s else { throw PdfError("not a stream") }
+        if strict { try Self.validatorDecodeParams(d, inflated: { try Zlib.inflate(Array(bytes[range])) }) }
         var data = Array(bytes[range])
         let filters: [PdfObject]
         switch try resolve(d["Filter"]) {
@@ -323,6 +492,38 @@ final class PdfReader {
             }
         }
         return data
+    }
+
+    /// The validator's decode preconditions (see `decodedStream(strict:)`); `inflated` gives the inflated data to check
+    /// that the PNG rows are whole.
+    private static func validatorDecodeParams(_ d: PdfDict, inflated: () throws -> [UInt8]) throws {
+        func single(_ v: PdfObject) throws -> PdfObject {
+            switch v {
+            case .ref: throw PdfError("indirect stream filter parameters")
+            case .array(let a) where a.isEmpty: return .null
+            case .array(let a) where a.count == 1: return a[0]
+            case .array: throw PdfError("more than one stream filter")
+            default: return v
+            }
+        }
+        let filter = try single(d["Filter"])
+        if filter.isNull { return }
+        guard case .name("FlateDecode") = filter else { throw PdfError("stream filter") }
+        let parms = try single(d["DecodeParms"])
+        if parms.isNull { return }
+        guard case .dict(let pd) = parms else { throw PdfError("stream /DecodeParms") }
+        func intOr(_ k: String, _ def: Int64) -> Int64 {
+            switch pd[k] {
+            case .null: return def
+            case .int(let v): return v
+            default: return -1
+            }
+        }
+        let pred = intOr("Predictor", 1), cols = intOr("Columns", 1)
+        if pred == 1 { return }
+        guard (10...15).contains(pred), (1...(1 << 16)).contains(cols), intOr("Colors", 1) == 1,
+              intOr("BitsPerComponent", 8) == 8 else { throw PdfError("stream predictor parameters") }
+        guard try inflated().count % Int(cols + 1) == 0 else { throw PdfError("partial PNG row") }
     }
 
     private static func unpredict(_ data: [UInt8], _ p: PdfDict) throws -> [UInt8] {
