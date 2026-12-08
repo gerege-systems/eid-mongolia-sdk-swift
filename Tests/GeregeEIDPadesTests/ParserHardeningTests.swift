@@ -521,10 +521,19 @@ final class ParserHardeningTests: XCTestCase {
 
     /// Shared hybrid-xref fixtures (`server/internal/validate/testdata/hybrid-xref/README.md`, Android identical): the
     /// reader opens exactly what the CA validator accepts at the xref level, so nothing it rejects is signable.
+    /// Found by walking up from this file: CA repo `server/internal/validate/testdata/hybrid-xref`, public mirror
+    /// `testdata/hybrid-xref` (scripts/publish-sdk-mirrors.sh copies it).
     func testHybridXrefFixtures() throws {
-        var dir = URL(fileURLWithPath: #filePath)
-        for _ in 0..<5 { dir.deleteLastPathComponent() }
-        dir.appendPathComponent("server/internal/validate/testdata/hybrid-xref")
+        var up = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        var found: URL?
+        while found == nil && up.path != "/" {
+            for rel in ["server/internal/validate/testdata/hybrid-xref", "testdata/hybrid-xref"] {
+                let d = up.appendingPathComponent(rel)
+                if found == nil && FileManager.default.fileExists(atPath: d.appendingPathComponent("README.md").path) { found = d }
+            }
+            up.deleteLastPathComponent()
+        }
+        let dir = try XCTUnwrap(found, "hybrid-xref fixtures not found")
         func load(_ name: String) throws -> [UInt8] { Array(try Data(contentsOf: dir.appendingPathComponent(name))) }
         for name in ["01-hybrid-base.pdf", "02-hybrid-signed-mobile.pdf", "04-hybrid-same-entry.pdf", "07-hybrid-later-modifies.pdf"] {
             let r = try PdfReader(try load(name))
