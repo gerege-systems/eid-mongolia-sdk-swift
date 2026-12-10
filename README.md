@@ -17,7 +17,7 @@
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/gerege-systems/eid-mongolia-sdk-swift.git", from: "0.12.0")
+    .package(url: "https://github.com/gerege-systems/eid-mongolia-sdk-swift.git", from: "0.13.0")
 ],
 targets: [
     .target(name: "App", dependencies: [
@@ -80,6 +80,16 @@ let body = try JSONEncoder().encode(done.registration(medium: .phone, sessionId:
   зэрэг илгээвэл CA 400). 409 `PRIOR_MISMATCH` бол `priorSignatures`-ийн тохирохыг `priorRevisionSha256` руу шилжүүлж
   дахин илгээнэ (CA угсарсан, горим A). revIndex 1 хуудасгүй, `fileName`-гүй, `medium` ↔ `sessionId` зөрчилтэй (phone-д sessionId заавал, token-д
   алга; `medium` орхивол sessionId-аас), эсвэл `claimedRole`-той prepare-д `onBehalfOf` (NTRMN-…) хоосон бол `REQUEST_INVALID`.
+- **Байгууллагын цахим тамга (e-Seal), QR-тэй** (Go `pades.SealPDF`, TS `sealPdf({qr:true})`, `docs/PADES_CLIENT_SIDE.md`
+  §4.5): `EidPades.sealPdf(pdf:certificate:options:seal:)` — prepare → `seal(dtbs, reservation)` → complete. SDK CA руу
+  хандахгүй: `seal` callback-ийг интегратор өгнө, түүний RP backend CA `POST /seal/{orgEtsi}`-ээр тамгалуулж гарын үсгийг
+  буцаана. `SealOptions.qr = true` бол дардсанд QR (`/verify/<docId>/<revIndex>`, APPEARANCE_SPEC §6.5) зурагдаж callback
+  `SealReservation(docId, revIndex)` авна — backend үүнийг тамгалах хүсэлттэй хамт илгээж байрлалыг нөөцөлнө (24 ц), дараа нь
+  `done.sealRegistration`-ийг (`JSONEncoder`) `POST /seal/{orgEtsi}/registrations` руу 7 хоногийн дотор заавал илгээнэ.
+  QR зөвхөн verify хуудасгүй баримтад; `qr` + `invisible` эсвэл docId-гүй гарын үсэгтэй баримт → `REQUEST_INVALID`; e-Seal биш
+  гэрчилгээ → `SIGNER_INVALID`. Автомат дардас (220×64 pt, баруун доод) багтахгүй бол үл харагдах тамга, нөөцгүй
+  (`reservation` nil). `Completed.toSealRegistration()` — тамганы бүртгэлийн бие (`docID, revIndex, cms, fileName?,
+  inSha256, sigRevSha256, outSha256, priorCmsSha256?`; medium/sessionID/onBehalfOf/signerEtsi/pageSha256 БАЙХГҮЙ).
 - Бүтцийн шалгалт (Go `PRECHECKS.md` #2a/#2b): давхарлалт > 256, ObjStm мөчлөг, `/Extends` > 64, `/Size` > 2^21 →
   `PDF_INVALID` (`complete`-д — `STATE_INVALID`).
 - `CompleteOptions.transport` — өөрийн HTTP (proxy, sandbox); анхдагч нь URLSession (10 с нийт deadline, redirect-гүй, ≤ 4 MiB).

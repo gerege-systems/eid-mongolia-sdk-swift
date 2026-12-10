@@ -141,7 +141,7 @@ final class GoldenTests: XCTestCase {
         let citizen = try certDER("citizen")
         let sealCert = try certDER("seal")
         var outputs: [String: Data] = [:]
-        var full = 0, skipped: [String] = [], sealed: [String] = []
+        var full = 0, skipped: [String] = [], sealed: [String] = [], sealPdfChecked = 0
         for c in m.cases {
             let signerCert = c.signer == "seal" ? sealCert : citizen
             let input: Data
@@ -237,6 +237,13 @@ final class GoldenTests: XCTestCase {
                 XCTAssertEqual(done.priorRevisionSha256, revisions(c.input), "\(c.name) priorRevision")
                 XCTAssertEqual(done.signerCert, signerCert, c.name)
                 try checkRegistration(done, c)
+                if c.signer == "seal" {
+                    try await checkSealPdf(input, c, certificate: signerCert, chain: chain, signingTime: m.signingTime,
+                                           complete: co, want: done)
+                    sealPdfChecked += 1
+                } else {
+                    XCTAssertThrowsError(try done.toSealRegistration(), "\(c.name): citizen signature has no seal body")
+                }
                 outputs[c.name] = done.pdf
                 full += 1
                 if c.signer == "seal" { sealed.append(c.name) }
@@ -256,6 +263,7 @@ final class GoldenTests: XCTestCase {
         // golden v12/v13 (APPEARANCE_SPEC.md §6): the QR-less and the QR seal-stamp cases completed byte-identically.
         XCTAssertEqual(sealed, ["seal-visible", "seal-visible-en", "seal-visible-third", "seal-qr-visible", "seal-qr-visible-en",
                                 "seal-qr-rotated90", "citizen-then-seal-qr", "seal-qr-then-seal-qr"])
+        XCTAssertEqual(sealPdfChecked, sealed.count, "public sealPdf replayed every seal case")
 
         // Visible on a signed document without a verify page (no docId): the citizen stamp needs the verify URL →
         // REQUEST_INVALID; the seal stamp has no URL → prepared (Go visibleSpec).
@@ -269,6 +277,24 @@ final class GoldenTests: XCTestCase {
             signerCert: sealCert, chain: chain, signingTime: m.signingTime, appearance: vis))
         XCTAssertEqual(sp.docId, "", "seal visible without docId")
         XCTAssertNotNil(sp.placement, "seal visible without docId")
+        // sealPdf: a QR seal on a signed document with no verify page / QR stamp and no docId → REQUEST_INVALID, nothing
+        // sealed; qr + invisible and a citizen certificate are rejected before prepare.
+        let bad: [(Data, EidPades.SealOptions, EidPadesError.Code)] = [
+            (sealCert, EidPades.SealOptions(signingTime: m.signingTime, chain: chain, appearance: vis, qr: true), .requestInvalid),
+            (sealCert, EidPades.SealOptions(invisible: true, qr: true), .requestInvalid),
+            (citizen, EidPades.SealOptions(chain: chain), .signerInvalid),
+        ]
+        for (cert, opts, wantCode) in bad {
+            do {
+                _ = try await EidPades.sealPdf(pdf: noPage, certificate: cert, options: opts) { _, _ in
+                    XCTFail("seal callback must not run")
+                    return Data()
+                }
+                XCTFail("sealPdf must fail")
+            } catch let e as EidPadesError {
+                XCTAssertEqual(e.code, wantCode, e.message)
+            }
+        }
         try checkDocIDRule(outputs, citizen: citizen, chain: chain, signingTime: m.signingTime)
     }
 
@@ -357,6 +383,49 @@ final class GoldenTests: XCTestCase {
 
     /// `Completed.registration` = Go `pades.Registration`: fileName from prepare, pageSha256 only for revIndex 1, prior
     /// signatures only as priorCmsSha256 (never also as priorRevisionSha256 — the CA answers 400), signerEtsi.
+    /// The public e-Seal writer (`sealPdf`, Go `SealPDF` / TS `sealPdf`) on the same golden case: the callback gets the
+    /// golden DTBS and, for a QR stamp, the reservation {docId, revIndex}; the output is byte-identical to the golden
+    /// prepare+complete (`want`), and `sealRegistration` is the `POST /seal/{orgEtsi}/registrations` body.
+    func checkSealPdf(_ input: Data, _ c: Case, certificate: Data, chain: [Data], signingTime: Date,
+                      complete: EidPades.CompleteOptions, want: EidPades.Completed) async throws {
+        let qr = c.sealQr ?? false
+        let a = try XCTUnwrap(c.prepare.appearance, c.name)
+        let o = EidPades.SealOptions(
+            reason: c.prepare.reason, signingTime: signingTime, chain: chain, complete: complete,
+            appearance: EidPades.SignatureAppearance(page: a.page ?? 0, x: a.x, y: a.y, width: a.width, height: a.height,
+                                                     lang: a.lang ?? c.prepare.lang, exact: a.exact ?? false),
+            qr: qr, docId: c.prepare.docId)
+        let sig = Self.unhex(try XCTUnwrap(c.expect.signature))
+        let wantDTBS = c.expect.dtbs
+        let wantReservation = qr ? EidPades.SealReservation(docId: c.expect.docId ?? "", revIndex: c.expect.revIndex ?? 0) : nil
+        let name = c.name
+        let done = try await EidPades.sealPdf(pdf: input, certificate: certificate, options: o) { dtbs, reservation in
+            XCTAssertEqual(Crypto.hex([UInt8](dtbs)), wantDTBS, "\(name) sealPdf dtbs")
+            XCTAssertEqual(reservation, wantReservation, "\(name) reservation")
+            return sig
+        }
+        XCTAssertEqual(done.outSha256, c.expect.outSha256, "\(name) sealPdf output")
+        XCTAssertEqual(done.pdf, want.pdf, name)
+        XCTAssertEqual(done.placement.map { [Double($0.page), $0.x, $0.y, $0.width, $0.height] },
+                       c.expect.placement.map { [Double($0.page), $0.x, $0.y, $0.width, $0.height] }, "\(name) sealPdf placement")
+        let r = try XCTUnwrap(done.sealRegistration, name)
+        XCTAssertEqual(r, try want.toSealRegistration(), name)
+        XCTAssertEqual(r.docID, c.expect.docId, name)
+        XCTAssertEqual(r.revIndex, c.expect.revIndex, name)
+        XCTAssertEqual(r.cms, want.cms.base64EncodedString(), name)
+        XCTAssertEqual([r.inSha256, r.sigRevSha256, r.outSha256],
+                       [c.expect.inputSha256, c.expect.sigRevSha256, c.expect.outSha256].map { $0 ?? "" }, name)
+        XCTAssertNil(r.fileName, name)
+        XCTAssertEqual(r.priorCmsSha256, (c.expect.priorCmsSha256 ?? []).isEmpty ? nil : c.expect.priorCmsSha256, name)
+        XCTAssertNil(r.priorRevisionSha256, name)
+        XCTAssertEqual(r.priorSignatures.map(\.revisionSha256), want.priorRevisionSha256, name)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(r)) as? [String: Any])
+        // CA dto.SealRegisterRequest: no medium, sessionID, onBehalfOf, signerEtsi, pageSha256.
+        XCTAssertEqual(Set(json.keys), Set(["docID", "revIndex", "cms", "inSha256", "sigRevSha256", "outSha256"]
+                                           + (r.revIndex > 1 ? ["priorCmsSha256"] : [])), name)
+        XCTAssertThrowsError(try want.registration(medium: .token)) // seal golden cases: no verify page / fileName
+    }
+
     func checkRegistration(_ done: EidPades.Completed, _ c: Case) throws {
         XCTAssertEqual(done.fileName, c.prepare.fileName.flatMap(EidPades.cleanFileName), c.name)
         guard done.fileName != nil, done.revIndex > 1 || done.hasPage else {

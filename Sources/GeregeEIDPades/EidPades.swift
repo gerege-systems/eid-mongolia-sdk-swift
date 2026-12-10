@@ -58,7 +58,7 @@ public enum EidPades {
         public var appearance: SignatureAppearance?
         /// Draw an e-Seal certificate's stamp WITH the QR (APPEARANCE_SPEC.md §6.5, golden v13). Not public (Go
         /// `PrepareOptions.sealQR`): the QR promises a registered `/verify/<docId>/<rev>`, so only a writer that registers
-        /// the seal may emit it — today only the golden cases marked `"sealQr": true` set it.
+        /// the seal may emit it — only `sealPdf(qr: true)` (and the golden cases marked `"sealQr": true`) set it.
         var sealQR = false
 
         public init(signerCert: Data, chain: [Data]? = nil, signerName: String? = nil, reason: String? = nil,
@@ -223,6 +223,10 @@ public enum EidPades {
         /// `PrepareOptions.claimedRole` carried through the state; nil when the signature is personal. `registration`
         /// requires `onBehalfOf` when this is set (the CA rejects a claimed role without an organisation).
         public var claimedRole: String? = nil
+        /// `sealPdf` only: where the visible seal stamp was drawn; nil when invisible or from `complete`.
+        public internal(set) var placement: Placement? = nil
+        /// `sealPdf` only: the CA `POST /seal/{orgEtsi}/registrations` body (`toSealRegistration()`); nil without a docId.
+        public internal(set) var sealRegistration: SealRegistration? = nil
     }
 
     // MARK: - prepare

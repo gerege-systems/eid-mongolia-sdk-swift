@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13.0 — 2026-12-10
+
+### Added — байгууллагын цахим тамга (e-Seal) QR-тэй + тамганы бүртгэлийн бие
+
+- `EidPades.sealPdf(pdf, certificate, options, seal)` — Go `pades.SealPDF` / TS `sealPdf`-тэй ижил: prepare → интеграторын
+  `seal(dtbs, reservation)` → complete. `SealOptions.qr` бол дардсанд QR (`/verify/<docId>/<revIndex>`) зурагдаж callback
+  `SealReservation(docId, revIndex)` авна — RP backend үүнийг CA `POST /seal/{orgEtsi}`-д илгээж нөөцөлнө (24 ц).
+- `Completed.sealRegistration` / `Completed.toSealRegistration()` — CA `POST /seal/{orgEtsi}/registrations`-ийн бие (7
+  хоногийн дотор), `placement`. SDK CA руу сүлжээгээр хандахгүй.
+- Шалгалт: golden v13 seal кейс бүр `sealPdf`-ээр байт-ижил, бүртгэлийн биеийн талбар/JSON түлхүүр.
+
 ## 0.12.0 — 2026-12-08
 
 ### Added — hybrid-reference PDF (`/XRefStm`, Word г.м.) дээр гарын үсэг зурна

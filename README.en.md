@@ -17,7 +17,7 @@ and embeds the signature into the PDF (`complete`: RFC 3161 timestamp + OCSP/CRL
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/gerege-systems/eid-mongolia-sdk-swift.git", from: "0.12.0")
+    .package(url: "https://github.com/gerege-systems/eid-mongolia-sdk-swift.git", from: "0.13.0")
 ],
 targets: [
     .target(name: "App", dependencies: [
